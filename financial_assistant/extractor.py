@@ -1,0 +1,154 @@
+"""Step 1 of the financial assistant: reads the user's question and extracts
+the companies, periods, variables and metrics it asks about.
+
+The model gets a plain prompt and answers with JSON as text. The code reads
+that JSON and checks it with the Pydantic classes below afterwards; the
+classes are never sent to the model. If the answer can't be read, the model
+is asked once more.
+
+The same code works with any provider; get_model picks Hugging Face, NVIDIA or Ollama.
+"""
+import os
+from datetime import date
+from typing import Literal
+
+from pydantic import BaseModel
+
+from errors import FallbackModel, RetryingModel, ask_for
+
+# the app's models: Gemma 4 31B on Hugging Face first, the same model on NVIDIA when a call fails.
+# Each is (provider, model); anyone can choose others when starting the app (app.py --help).
+MAIN_MODEL = ("huggingface", "google/gemma-4-31B-it:deepinfra")   # DeepInfra: supports the JSON schema, Novita does not
+BACKUP_MODEL = ("nvidia", "google/gemma-4-31b-it")
+TIMEOUT = 45  # seconds one model call may take before it counts as a timeout (and is retried)
+
+AVAILABLE_INPUTS = [
+    "Revenue", "Cost of Revenue", "Gross Profit", "Operating Income", "Net Income", "EPS Diluted",
+    "Cash and Cash Equivalents", "Operating Cash Flow", "Capital Expenditures", "Total Assets",
+    "Total Current Assets", "Total Current Liabilities", "Total Liabilities",
+    "Total Stockholders Equity", "Total Debt", "Shares Outstanding", "Price",
+]
+
+PROMPT = """Read the user's question about public companies' financial data and extract:
+1. companies: every company mentioned, copied exactly as written in the question.
+2. periods: every period mentioned, as a year and one of FY, Q1, Q2, Q3, Q4. Use FY when no quarter is mentioned. If the question asks to show a value over a range of years (for example, "from 2020 to 2024"), list every year in the range. If it asks how much something changed between two years, list only those two years.
+3. variables: every financial variable asked for directly.
+4. metrics: every calculation the question needs, with the variables it needs: a metric (for example a margin or a ratio), or a change or growth between periods or companies.
+5. unsupported: anything else the question asks for that isn't one of the variable names below or a metric built from them, in plain words (for example "number of employees").
+6. chart: "yes" if the user asks to see a chart, graph or plot, otherwise "no".
+If the question doesn't name a company, a year or quarter, or a variable or metric, don't guess it: leave that list empty.
+
+Today's date: {today}.
+Use only these variable names: {inputs}
+
+Answer with JSON only, in this format:
+{{"companies": ["..."], "periods": [{{"year": 2024, "period": "FY"}}], "variables": ["..."], "metrics": [{{"name": "...", "variables": ["..."]}}], "unsupported": ["..."], "chart": "yes or no"}}
+
+Question: {question}"""
+
+
+class Period(BaseModel):
+    year: int
+    period: Literal["FY", "Q1", "Q2", "Q3", "Q4"]
+
+
+class Metric(BaseModel):
+    name: str
+    variables: list[str]
+
+
+class Extraction(BaseModel):
+    """What the model's JSON answer must look like, checked after it answers."""
+    companies: list[str]
+    periods: list[Period]
+    variables: list[str] = []
+    metrics: list[Metric] = []
+    unsupported: list[str] = []
+    chart: Literal["yes", "no"] = "no"
+
+
+def get_model(provider, model_name, thinking=None):
+    """Returns a LangChain chat model for the chosen provider ("huggingface",
+    "nvidia" or "ollama"), at temperature 0
+    with a fixed seed, so repeated runs give the same answers.
+
+    thinking: for Ollama models that can think (like gpt-oss), False turns it
+    off and True turns it on; None leaves the model's own default.
+
+    The model is wrapped in errors.RetryingModel, so every step's call tries
+    again after a rate limit or when the model is briefly unavailable. Each
+    call waits at most TIMEOUT seconds for an answer; without it a silent
+    Ollama would be waited for forever (its library has no limit)."""
+    if provider == "ollama":
+        from langchain_ollama import ChatOllama
+        return RetryingModel(ChatOllama(model=model_name, temperature=0, seed=42, reasoning=thinking,
+                                        client_kwargs={"timeout": TIMEOUT}))
+    if provider == "nvidia":
+        # NVIDIA's OpenAI-compatible address, the same client as Hugging Face, so the JSON schema is sent
+        # the same way; the key is read from the NVIDIA_API_KEY setting, never written in the code
+        from langchain_openai import ChatOpenAI
+        return RetryingModel(ChatOpenAI(model=model_name, base_url="https://integrate.api.nvidia.com/v1",
+                                        api_key=os.environ.get("NVIDIA_API_KEY"), temperature=0, seed=42,
+                                        max_tokens=2000, timeout=TIMEOUT, max_retries=0))
+    if provider == "huggingface":
+        # Hugging Face's router; ":deepinfra" at the end of the name picks the provider that runs it.
+        # The token is read from the HF_TOKEN setting on the computer, never written in the code.
+        from langchain_openai import ChatOpenAI
+        return RetryingModel(ChatOpenAI(model=model_name, base_url="https://router.huggingface.co/v1",
+                                        api_key=os.environ.get("HF_TOKEN"), temperature=0, seed=42,
+                                        max_tokens=2000, timeout=TIMEOUT, max_retries=0))
+    raise ValueError(f"unknown provider: {provider}")
+
+
+def app_model(main=MAIN_MODEL, backup=BACKUP_MODEL):
+    """The model the app uses: main, with backup answering a call that main fails.
+    Each is (provider, model); backup None means no backup."""
+    model = get_model(*main)
+    return FallbackModel(model, get_model(*backup)) if backup else model
+
+
+def extract(model, question, today=None):
+    """Asks the model to extract the question's information, in the Extraction shape.
+    Tries a second time if the first answer can't be read; raises if both fail."""
+    today = today or date.today().isoformat()
+    prompt = PROMPT.format(today=today, inputs=", ".join(AVAILABLE_INPUTS), question=question)
+    for attempt in range(2):
+        try:
+            return ask_for(model, prompt, Extraction)
+        except ValueError:
+            if attempt == 1:
+                raise
+
+
+# what the assistant does; the reply to a question that asks for nothing it can do
+# (a joke, investment advice, its instructions). A fixed text, so a message can't change it.
+ROLE = ("I'm a financial assistant for US public companies. I can look up financial values from their 10-K "
+        "and 10-Q reports, such as revenue, net income or total debt, and calculate financial metrics from "
+        "them, such as margins, growth or free cash flow. For example, you can ask: "
+        "\"What was Apple's revenue in 2024?\"")
+
+
+def missing_info(extraction):
+    """What the question doesn't say, as one message to the user, e.g.
+    'Please tell me the company and the year or quarter, for example: ...'.
+    An empty string means the question is complete and the next steps can run.
+    If the question only asks for things that aren't supported (e.g. the number
+    of employees), the message says so instead."""
+    if extraction.unsupported and not extraction.variables and not extraction.metrics:
+        return ROLE
+    missing = []
+    if not extraction.companies:
+        missing.append("the company")
+    if not extraction.periods:
+        missing.append("the year or quarter")
+    if not extraction.variables and not extraction.metrics:
+        missing.append("which financial value you want")
+    if not missing:
+        return ""
+    if len(missing) == 1:
+        text = missing[0]
+    elif len(missing) == 2:
+        text = f"{missing[0]} and {missing[1]}"
+    else:
+        text = f"{missing[0]}, {missing[1]}, and {missing[2]}"
+    return f'Please tell me {text}, for example: "What was Apple\'s revenue in 2024?"'

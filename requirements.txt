@@ -6,3 +6,11 @@ bitsandbytes
 requests
 beautifulsoup4
 gradio
+langgraph
+langchain-openai
+langchain-ollama
+pydantic
+httpx
+yfinance
+plotly
+pytest

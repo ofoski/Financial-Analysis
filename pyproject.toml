@@ -6,3 +6,4 @@ ignore = ["RUF005"]
 # assert is how pytest tests are supposed to work, not a risk here.
 "guided_app/tests/*" = ["S101"]
 "services/mcp_server/tests/*" = ["S101"]
+"financial_assistant/tests/*" = ["S101"]

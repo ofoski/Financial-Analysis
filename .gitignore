@@ -41,5 +41,11 @@ Thumbs.db
 # Runtime state
 progress.json
 
+# financial_assistant: made on first run (fasb_definitions.py downloads it), and test data kept local
+financial_assistant/fasb_definitions.json
+financial_assistant/questions.json
+financial_assistant/answers.json
+financial_assistant/WORKFLOW.md
+
 # Separate git repo (a Hugging Face Space clone), not part of this repo
 hf_space/
