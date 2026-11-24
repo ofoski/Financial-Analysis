@@ -18,13 +18,11 @@ Try `variable_lookup/` online: [huggingface.co/spaces/Ofoski/filing-variable-loo
 
 ## ⚙️ How it works
 
-```mermaid
-flowchart TD
-    A["variable_lookup<br/>pick company, period, variables"] --> D
-    D["Find the real filing on SEC EDGAR<br/>and its statement pages"] --> E["Candidate line items<br/>from the filing"]
-    E --> F["Fine-tuned Qwen2.5-3B<br/>picks the matching line items"]
-    F --> G["Value for each variable"]
-```
+1. **Pick** a company, period and variables from the dropdowns.
+2. **Find** the real filing on SEC EDGAR and its statement pages.
+3. **Collect** the candidate line items from the filing.
+4. **Match:** the fine-tuned Qwen2.5-3B picks the line item(s) for each variable.
+5. **Show** the value for each variable.
 
 ### `variable_lookup/`
 
@@ -54,11 +52,11 @@ The agent chains the tools to answer a question, for example:
 
 1. Clone the whole repo.
 2. Open `xbrl_pipeline/edgar_helpers.py` and replace the placeholder `HEADERS` User-Agent with your own name and email. SEC asks every program that downloads from EDGAR to identify itself this way.
-3. Install the requirements for the app once, from the repo root:
+3. Install the app's requirements once, from the repo root:
    ```bash
    python -m venv venv
    venv\Scripts\activate      # on Windows; source venv/bin/activate on macOS/Linux
-   pip install -r requirements.txt
+   pip install -r variable_lookup/requirements.txt gradio
    ```
 4. Run the app.
 
@@ -126,7 +124,8 @@ Financial-Analysis/
 │   ├── app.py                       # Gradio UI (company/period/variable dropdowns)
 │   ├── pipeline.py                  # Fetches real filing data, runs the fine-tuned adapter, resolves the real value
 │   ├── build_company_list.py        # One-time build: filters SEC's full company list to real 10-K/10-Q filers
-│   └── companies_cache.json         # That build script's cached output
+│   ├── companies_cache.json         # That build script's cached output
+│   └── requirements.txt             # Requirements for variable_lookup
 │
 ├── qlora_adapter/                   # The fine-tuned model variable_lookup uses
 │   ├── adapter/                     # The trained LoRA adapter weights (Qwen2.5-3B base)
@@ -149,6 +148,5 @@ Financial-Analysis/
 │
 ├── .dockerignore                    # services/mcp_server/Dockerfile builds from the repo root, this keeps that build small
 ├── .mcp.json                        # Connects Claude Code to the MCP server locally
-├── requirements.txt                 # Requirements for variable_lookup
 └── README.md
 ```
