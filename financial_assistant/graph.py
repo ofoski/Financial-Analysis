@@ -3,9 +3,9 @@
 Each step is a node that calls the existing functions; the nodes share one
 state (a dictionary), and the edges decide which node runs next:
 
-    rewrite --> extract --(information missing?)--> answer --> chart
+    rewrite --> extract --(information missing?)--> answer
                    |
-                resolve --> format layer --> get values --> calculate --> answer --> chart
+                resolve --> format layer --> get values --> calculate --> answer
 
     rewrite       rewrite.rewrite_question: a follow-up message as a complete question
     extract       extractor.extract, extractor.missing_info
@@ -14,7 +14,7 @@ state (a dictionary), and the edges decide which node runs next:
     get values    values.get_value, or the "doesn't apply" result
     calculate     calculator.calculate_all
     answer        answer.answer, or the missing-information message
-    chart         charts.chart_plans: the charts for the answer, if one helps (none for one value)
+Charts are drawn by the app from the finished state, by fixed rules (charts.figures), with no model.
 
 Conversation memory: the graph is compiled with a checkpointer, which saves the
 state after each message under the conversation's ID (thread_id). The answer
@@ -30,6 +30,7 @@ the same time instead of one after another. The results keep their order.
 
 Every node adds its time to state["seconds"]. ask() runs one message.
 """
+import contextvars
 import hashlib
 import json
 import time
@@ -42,10 +43,10 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 import cache
+from monitoring import note_cache_hit
 from answer import answer as write_answer
 from calculator import calculate_all
-from charts import chart_plans, chart_values
-from errors import error_kind, log_error
+from charts import figures
 from extractor import Extraction, app_model, extract, missing_info
 from formats import not_applicable, not_applicable_result
 from resolver import ask_official_name, choose_company, find_company, find_filing
@@ -69,6 +70,7 @@ def saved(step, inputs, make):
     key = f"{step}:{cache.PROMPT_VERSION}:{hashlib.sha256(text.encode()).hexdigest()}"
     found = cache.get(key)
     if found is not None:
+        note_cache_hit()   # monitoring: this step reused a saved result
         return found
     result = make()
     return cache.put(key, result) if result else result
@@ -76,9 +78,11 @@ def saved(step, inputs, make):
 
 def in_parallel(function, jobs):
     """function(*job) for every job, run by WORKERS threads at the same time;
-    the results come back in the order of the jobs."""
+    the results come back in the order of the jobs. Each job runs in a copy of the caller's
+    context, so its model calls still carry the step and chat ID (monitoring.TokenListener)."""
+    contexts = [contextvars.copy_context() for _ in jobs]
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        return list(pool.map(lambda job: function(*job), jobs))
+        return list(pool.map(lambda context, job: context.run(function, *job), contexts, jobs))
 
 
 class State(TypedDict, total=False):
@@ -100,8 +104,6 @@ class State(TypedDict, total=False):
     problems: list          # what couldn't be found, each with a plain message
     calculations: list
     answer: str
-    charts: list            # the model's chart descriptions (charts.chart_plans), [] for none
-    chart_values: dict      # {value name: number} the charts are drawn from
     seconds: dict           # time per node
 
 
@@ -155,6 +157,8 @@ def build_graph(model):
             if company["status"] != "found":
                 problems.append({"company": text, "message": company.get("message", "")})
                 continue
+            if any(other["cik"] == company["cik"] for other in companies):
+                continue   # two names for one company ("Apple Inc." and "AAPL"): looked up once
             names[company["name"]] = text
             tickers[company["name"]] = company["ticker"]
             companies.append(company)
@@ -213,28 +217,11 @@ def build_graph(model):
             reply = saved("answer", inputs, lambda: write_answer(
                 model, state["question"], state["values"], state["calculations"],
                 state["problems"], state["names"], state.get("tickers")))
-        # a chart is offered when the user didn't ask for one and there are at least 2 values to compare
-        found = [v for v in state.get("values", []) if v.get("status") == "found"]
-        offer = (not state.get("missing") and state["extraction"].get("chart") != "yes" and len(found) >= 2)
+        # a chart is offered when the user didn't ask for one and the chart rules give one (charts.figures)
+        offer = (not state.get("missing") and state["extraction"].get("chart") != "yes" and bool(figures(state)))
         remembered = f"{reply}\n\n{CHART_QUESTION}" if offer else reply
         history = state.get("history", []) + [{"user": state["message"], "assistant": remembered}]
         return {"answer": reply, "history": history, "offer_chart": offer, "seconds": timed(state, "answer", start)}
-
-    def chart_node(state):
-        """The charts for the answer (charts.py), only when the user asked for a chart.
-        Skipped without a model call otherwise, or when the question had missing information
-        or fewer than 2 values. A failed chart never breaks the answer:
-        it's logged, and the answer is shown without a chart."""
-        start = time.time()
-        named = {}
-        plans = []
-        if state["extraction"].get("chart") == "yes" and not state.get("missing") and state.get("values"):
-            named = chart_values(state["values"], state.get("calculations", []), state["extraction"]["metrics"])
-            try:
-                plans = chart_plans(model, state["question"], named)
-            except Exception as error:  # noqa: BLE001
-                log_error(error_kind(error), error, state["question"], "chart", getattr(error, "tries", 1))
-        return {"charts": plans, "chart_values": named, "seconds": timed(state, "chart", start)}
 
     def after_rewrite(state):
         """A reply to the user or a chart-only message ends the turn; a question goes on to the next steps."""
@@ -252,7 +239,6 @@ def build_graph(model):
     graph.add_node("values", values_node)
     graph.add_node("calculate", calculate_node)
     graph.add_node("answer", answer_node)
-    graph.add_node("chart", chart_node)
     graph.add_edge(START, "rewrite")
     graph.add_conditional_edges("rewrite", after_rewrite, ["extract", END])
     graph.add_conditional_edges("extract", after_extract, ["answer", "resolve"])
@@ -260,8 +246,7 @@ def build_graph(model):
     graph.add_edge("format_layer", "values")
     graph.add_edge("values", "calculate")
     graph.add_edge("calculate", "answer")
-    graph.add_edge("answer", "chart")
-    graph.add_edge("chart", END)
+    graph.add_edge("answer", END)
     return graph.compile(checkpointer=MemorySaver())
 
 

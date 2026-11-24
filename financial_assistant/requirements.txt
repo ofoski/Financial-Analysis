@@ -1,0 +1,12 @@
+# what financial_assistant needs to run (pip install -r requirements.txt); the project's
+# root requirements.txt also has the packages of its other parts (fine-tuning, etc.)
+gradio
+langgraph
+langchain-openai
+pydantic
+requests
+beautifulsoup4
+httpx
+yfinance
+plotly
+pytest

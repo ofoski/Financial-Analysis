@@ -6,7 +6,7 @@ that JSON and checks it with the Pydantic classes below afterwards; the
 classes are never sent to the model. If the answer can't be read, the model
 is asked once more.
 
-The same code works with any provider; get_model picks Hugging Face, NVIDIA or Ollama.
+The model runs on Cloudflare Workers AI (get_model), on several accounts.
 """
 import os
 from datetime import date
@@ -14,12 +14,15 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from errors import FallbackModel, RetryingModel, ask_for
+from errors import AccountsModel, RetryingModel, ask_for
+from monitoring import TokenListener
 
-# the app's models: Gemma 4 31B on Hugging Face first, the same model on NVIDIA when a call fails.
-# Each is (provider, model); anyone can choose others when starting the app (app.py --help).
-MAIN_MODEL = ("huggingface", "google/gemma-4-31B-it:deepinfra")   # DeepInfra: supports the JSON schema, Novita does not
-BACKUP_MODEL = ("nvidia", "google/gemma-4-31b-it")
+# the app's model: Gemma 4 26B on Cloudflare (free, on several accounts, one after another as their
+# daily Neurons run out). (provider, model); another Cloudflare model can be chosen when starting the app.
+MAIN_MODEL = ("cloudflare", "@cf/google/gemma-4-26b-a4b-it")
+# the Cloudflare accounts used, in order: the endings of their settings, e.g. "_2" means
+# CLOUDFLARE_ACCOUNT_ID_2 and CLOUDFLARE_API_TOKEN_2. Account 5 (_5) is kept as a reserve, not used.
+CLOUDFLARE_ACCOUNTS = ["", "_2", "_3", "_4"]
 TIMEOUT = 45  # seconds one model call may take before it counts as a timeout (and is retried)
 
 AVAILABLE_INPUTS = [
@@ -32,7 +35,7 @@ AVAILABLE_INPUTS = [
 PROMPT = """Read the user's question about public companies' financial data and extract:
 1. companies: every company mentioned, copied exactly as written in the question.
 2. periods: every period mentioned, as a year and one of FY, Q1, Q2, Q3, Q4. Use FY when no quarter is mentioned. If the question asks to show a value over a range of years (for example, "from 2020 to 2024"), list every year in the range. If it asks how much something changed between two years, list only those two years.
-3. variables: every financial variable asked for directly.
+3. variables: every financial variable asked for directly. Don't list a variable here only because a metric needs it: the metric already lists its own variables.
 4. metrics: every calculation the question needs, with the variables it needs: a metric (for example a margin or a ratio), or a change or growth between periods or companies.
 5. unsupported: anything else the question asks for that isn't one of the variable names below or a metric built from them, in plain words (for example "number of employees").
 6. chart: "yes" if the user asks to see a chart, graph or plot, otherwise "no".
@@ -67,44 +70,39 @@ class Extraction(BaseModel):
     chart: Literal["yes", "no"] = "no"
 
 
-def get_model(provider, model_name, thinking=None):
-    """Returns a LangChain chat model for the chosen provider ("huggingface",
-    "nvidia" or "ollama"), at temperature 0
+def cloudflare_model(model_name, ending):
+    """One Cloudflare account's model. Its account ID and token are read from the
+    CLOUDFLARE_ACCOUNT_ID<ending> and CLOUDFLARE_API_TOKEN<ending> settings, never written
+    in the code. Gemma 4 thinks by default; thinking is switched off, as in the tests."""
+    from langchain_openai import ChatOpenAI
+    account = os.environ.get(f"CLOUDFLARE_ACCOUNT_ID{ending}", "").strip()
+    return ChatOpenAI(model=model_name, base_url=f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1",
+                      api_key=os.environ.get(f"CLOUDFLARE_API_TOKEN{ending}", "").strip(), temperature=0, seed=42,
+                      max_tokens=2000, timeout=TIMEOUT, max_retries=0,
+                      extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                      callbacks=[TokenListener(f"cloudflare account {CLOUDFLARE_ACCOUNTS.index(ending) + 1}")])
+
+
+def get_model(provider, model_name):
+    """Returns a LangChain chat model for the provider ("cloudflare"), at temperature 0
     with a fixed seed, so repeated runs give the same answers.
 
-    thinking: for Ollama models that can think (like gpt-oss), False turns it
-    off and True turns it on; None leaves the model's own default.
+    Cloudflare uses every account in CLOUDFLARE_ACCOUNTS whose settings exist, one after
+    another as their daily Neurons run out (errors.AccountsModel).
 
     The model is wrapped in errors.RetryingModel, so every step's call tries
     again after a rate limit or when the model is briefly unavailable. Each
-    call waits at most TIMEOUT seconds for an answer; without it a silent
-    Ollama would be waited for forever (its library has no limit)."""
-    if provider == "ollama":
-        from langchain_ollama import ChatOllama
-        return RetryingModel(ChatOllama(model=model_name, temperature=0, seed=42, reasoning=thinking,
-                                        client_kwargs={"timeout": TIMEOUT}))
-    if provider == "nvidia":
-        # NVIDIA's OpenAI-compatible address, the same client as Hugging Face, so the JSON schema is sent
-        # the same way; the key is read from the NVIDIA_API_KEY setting, never written in the code
-        from langchain_openai import ChatOpenAI
-        return RetryingModel(ChatOpenAI(model=model_name, base_url="https://integrate.api.nvidia.com/v1",
-                                        api_key=os.environ.get("NVIDIA_API_KEY"), temperature=0, seed=42,
-                                        max_tokens=2000, timeout=TIMEOUT, max_retries=0))
-    if provider == "huggingface":
-        # Hugging Face's router; ":deepinfra" at the end of the name picks the provider that runs it.
-        # The token is read from the HF_TOKEN setting on the computer, never written in the code.
-        from langchain_openai import ChatOpenAI
-        return RetryingModel(ChatOpenAI(model=model_name, base_url="https://router.huggingface.co/v1",
-                                        api_key=os.environ.get("HF_TOKEN"), temperature=0, seed=42,
-                                        max_tokens=2000, timeout=TIMEOUT, max_retries=0))
+    call waits at most TIMEOUT seconds for an answer."""
+    if provider == "cloudflare":
+        endings = [e for e in CLOUDFLARE_ACCOUNTS if os.environ.get(f"CLOUDFLARE_API_TOKEN{e}")]
+        return RetryingModel(AccountsModel([cloudflare_model(model_name, e) for e in endings]))
     raise ValueError(f"unknown provider: {provider}")
 
 
-def app_model(main=MAIN_MODEL, backup=BACKUP_MODEL):
-    """The model the app uses: main, with backup answering a call that main fails.
-    Each is (provider, model); backup None means no backup."""
-    model = get_model(*main)
-    return FallbackModel(model, get_model(*backup)) if backup else model
+def app_model(main=MAIN_MODEL):
+    """The model the app uses: (provider, model), by default MAIN_MODEL. There's no backup model:
+    when every Cloudflare account's daily amount is used up, the user is told to try again tomorrow."""
+    return get_model(*main)
 
 
 def extract(model, question, today=None):

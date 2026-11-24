@@ -1,0 +1,209 @@
+"""Monitoring: every question the app answers, and each of its steps, saved in one SQLite file
+(logs/monitoring.sqlite), so token use, time and answers can be checked later. Rows older than
+KEEP_DAYS are deleted. No names, IP addresses or keys are saved.
+
+questions: one row per question: when, which chat, what the user typed, the complete question,
+           the answer (or the error message shown), the status, the model, whether the cache was
+           used, and the totals.
+steps:     4 rows per question, one per measure (input tokens, output tokens, seconds, output),
+           with one column per step (rewrite, extract, resolve, format_layer, values, calculate,
+           answer). The output row holds what each step produced.
+"""
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+from langchain_core.callbacks import BaseCallbackHandler
+from langgraph.config import get_config
+
+import cache
+
+FILE = Path(__file__).parent / "logs" / "monitoring.sqlite"
+KEEP_DAYS = 90
+
+_calls = {}                   # {chat ID: [one dict per model call of the question running in that chat]}
+_calls_lock = threading.Lock()   # parallel steps add calls at the same time
+
+
+class TokenListener(BaseCallbackHandler):
+    """Attached to each model (extractor.get_model): after every call it notes the step that made it,
+    the model, the seconds, and the input and output tokens (and Cloudflare's Neurons). LangGraph
+    passes the step's name and the chat ID with each call, also to the calls a step runs in parallel."""
+
+    def __init__(self, model):
+        self.model = model   # e.g. "cloudflare account 2" or "huggingface google/gemma-4-31B-it"
+        self.started = {}    # {call ID: (start time, step, chat ID)}
+
+    def on_chat_model_start(self, serialized, messages, *, run_id, metadata=None, **kwargs):
+        metadata = metadata or {}
+        self.started[run_id] = (time.time(), metadata.get("langgraph_node"), metadata.get("thread_id"))
+
+    def on_llm_end(self, response, *, run_id, **kwargs):
+        start, step, chat_id = self.started.pop(run_id, (time.time(), None, None))
+        usage = (response.llm_output or {}).get("token_usage") or {}
+        add_call(chat_id, {"step": step, "model": self.model, "seconds": round(time.time() - start, 2),
+                           "input_tokens": usage.get("prompt_tokens") or 0,
+                           "output_tokens": usage.get("completion_tokens") or 0, "neurons": usage.get("neurons")})
+
+    def on_llm_error(self, error, *, run_id, **kwargs):
+        start, step, chat_id = self.started.pop(run_id, (time.time(), None, None))
+        add_call(chat_id, {"step": step, "model": self.model, "seconds": round(time.time() - start, 2),
+                           "input_tokens": 0, "output_tokens": 0, "error": f"{type(error).__name__}: {error}"[:300]})
+
+
+def add_call(chat_id, call):
+    """Notes one model call under its chat."""
+    with _calls_lock:
+        _calls.setdefault(chat_id, []).append(call)
+
+
+def take_calls(chat_id):
+    """The model calls noted for a chat since the last time, and forgets them (one question's calls)."""
+    with _calls_lock:
+        return _calls.pop(chat_id, [])
+
+
+def note_cache_hit():
+    """Called where the app reuses a saved model result instead of asking the model: notes it under
+    the running step and chat, so a step with 0 tokens shows it came from the cache."""
+    try:
+        config = get_config()   # LangGraph tells which step and chat are running
+    except RuntimeError:
+        return                  # not inside the app's graph (a test script): nothing to note
+    add_call(config.get("configurable", {}).get("thread_id"),
+             {"step": config.get("metadata", {}).get("langgraph_node"), "from_cache": True})
+
+
+# the steps, in the order of the steps table's columns
+STEPS = ["rewrite", "extract", "resolve", "format_layer", "values", "calculate", "answer"]
+
+
+def periods_text(periods):
+    """[{"year": 2024, "period": "FY"}] -> 'FY 2024'."""
+    return ", ".join(f"{p.get('period')} {p.get('year')}" for p in periods or [])
+
+
+def extract_text(state):
+    """What the extract step found: 'Apple | FY 2024 | Revenue | calculations: gross margin'."""
+    e = state.get("extraction") or {}
+    parts = [", ".join(e.get("companies", [])), periods_text(e.get("periods")), ", ".join(e.get("variables", []))]
+    if e.get("metrics"):
+        parts.append("calculations: " + ", ".join(m["name"] for m in e["metrics"]))
+    return " | ".join(part for part in parts if part)
+
+
+def resolve_text(state):
+    """The companies and reports found, and what wasn't found."""
+    parts = [f"{company['name']} ({filing['period']} {filing['year']}, report of {filing['report_date']})"
+             for company, filing in state.get("filings", [])]
+    for p in state.get("problems", []):
+        where = " ".join(str(x) for x in (p.get("company") or p.get("item"), p.get("period")) if x)
+        parts.append(f"{where}: {p.get('message')}")
+    return "; ".join(parts)
+
+
+def format_text(state):
+    """The values marked as not applying to the company's type, or 'nothing excluded'."""
+    marked = [f"{variable}: {kind}" for skip in (state.get("skip") or {}).values() for variable, kind in skip.items()]
+    return "; ".join(marked) or "nothing excluded"
+
+
+def values_text(state):
+    """Each value with its amount and tags: 'Apple Inc., Revenue FY 2024 = 391,035,000,000 (RevenueFrom...)'."""
+    parts = []
+    for v in state.get("values", []):
+        if v.get("status") == "found":
+            parts.append(f"{v['company']}, {v['variable']} {v['period']} = {v['value']:,.0f} "
+                         f"({', '.join(v.get('tags') or [])})")
+        else:
+            parts.append(f"{v['company']}, {v['variable']} {v['period']}: {v.get('message', v.get('status'))}")
+    return "; ".join(parts)
+
+
+def calculate_text(state):
+    """Each formula and its result, or 'no calculation'."""
+    return "; ".join(f"{c['formula']} = {c.get('text') or c.get('message')}"
+                     for c in state.get("calculations", [])) or "no calculation"
+
+
+# the output row: what each step produced. rewrite and answer are left empty: the complete
+# question and the answer are already in the questions table
+STEP_OUTPUT = {"extract": extract_text, "resolve": resolve_text, "format_layer": format_text,
+               "values": values_text, "calculate": calculate_text}
+
+
+def record_question(chat_id, message, started, state, status, answer, model, error=None):
+    """Saves one finished turn: its row in questions and its 4 rows in steps (input tokens, output
+    tokens, seconds, output). A step that didn't run this turn is left empty."""
+    calls = take_calls(chat_id)
+    ran = dict(state.get("seconds", {}))   # the app's own time per step, for the steps that ran
+    for call in calls:   # a step that failed has no time of its own, but its calls are noted
+        if call.get("step") and call["step"] not in ran:
+            ran[call["step"]] = round(sum(c.get("seconds") or 0 for c in calls if c.get("step") == call["step"]), 2)
+    rows = {"input tokens": {}, "output tokens": {}, "seconds": {}, "output": {}}
+    for step in STEPS:
+        if step not in ran:
+            continue
+        model_calls = [c for c in calls if c.get("step") == step and not c.get("from_cache")]
+        rows["input tokens"][step] = sum(c.get("input_tokens") or 0 for c in model_calls)
+        rows["output tokens"][step] = sum(c.get("output_tokens") or 0 for c in model_calls)
+        rows["seconds"][step] = ran[step]
+        if step in STEP_OUTPUT:
+            rows["output"][step] = STEP_OUTPUT[step](state)
+    question = {"asked_at": started, "chat_id": chat_id, "message": message,
+                "question": state.get("question") if "rewrite" in ran else None,
+                "answer": answer, "status": status, "error": error, "model": model,
+                "cache_used": any(c.get("from_cache") for c in calls),
+                "total_seconds": round(time.time() - started, 2),
+                "total_input_tokens": sum(rows["input tokens"].values()),
+                "total_output_tokens": sum(rows["output tokens"].values()),
+                "prompt_version": cache.PROMPT_VERSION}
+    return save_question(question, rows)
+
+
+QUESTION_COLUMNS = ["asked_at", "chat_id", "message", "question", "answer", "status", "error", "model", "cache_used",
+                    "total_seconds", "total_input_tokens", "total_output_tokens", "prompt_version"]
+
+
+def connect():
+    """The monitoring database, created on first use; rows older than KEEP_DAYS are deleted.
+
+    questions: one row per question (id is the primary key).
+    steps:     4 rows per question (input tokens, output tokens, seconds, output), one column per
+               step; id links to questions.id, and id + measure is the primary key."""
+    FILE.parent.mkdir(exist_ok=True)
+    connection = sqlite3.connect(FILE)
+    connection.executescript("""
+        CREATE TABLE IF NOT EXISTS questions (
+            id INTEGER PRIMARY KEY, asked_at TEXT, chat_id TEXT, message TEXT, question TEXT, answer TEXT,
+            status TEXT, error TEXT, model TEXT, cache_used TEXT, total_seconds REAL,
+            total_input_tokens INTEGER, total_output_tokens INTEGER, prompt_version TEXT);
+        CREATE TABLE IF NOT EXISTS steps (
+            id INTEGER REFERENCES questions(id), measure TEXT,
+            rewrite, extract, resolve, format_layer, "values", calculate, answer,
+            PRIMARY KEY (id, measure));
+    """)
+    old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - KEEP_DAYS * 24 * 60 * 60))
+    connection.execute("DELETE FROM steps WHERE id IN (SELECT id FROM questions WHERE asked_at < ?)", (old,))
+    connection.execute("DELETE FROM questions WHERE asked_at < ?", (old,))
+    return connection
+
+
+def save_question(question, rows):
+    """Saves one question (the questions columns) and its step rows ({measure: {step: value}}).
+    Returns the question's id."""
+    question = dict(question, asked_at=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(question["asked_at"])),
+                    cache_used="yes" if question.get("cache_used") else "no")
+    with connect() as connection:
+        cursor = connection.execute(
+            "INSERT INTO questions (asked_at, chat_id, message, question, answer, status, error, model, cache_used, "
+            "total_seconds, total_input_tokens, total_output_tokens, prompt_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [question.get(column) for column in QUESTION_COLUMNS])
+        question_id = cursor.lastrowid
+        connection.executemany(
+            'INSERT INTO steps (id, measure, rewrite, extract, resolve, format_layer, "values", calculate, answer) '
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [[question_id, measure] + [values.get(step) for step in STEPS] for measure, values in rows.items()])
+    return question_id

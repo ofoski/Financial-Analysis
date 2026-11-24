@@ -281,7 +281,8 @@ def find_filing(cik, year, period):
     returned as 'no_q4' for the next step to handle.
 
     Returns status 'found' (with filing_id, report_date and document),
-    'not_filed_yet' or 'not_found'. Two filings claiming the same period
+    'not_filed_yet', 'not_readable' (the report's file can't be found on SEC) or
+    'not_found'. Two filings claiming the same period
     (a company labeling mistake) counts as 'not_found' too. Anything not
     found also has a plain "message" for the user."""
     if period == "Q4":
@@ -291,8 +292,14 @@ def find_filing(cik, year, period):
     matches = filings_for(cik, year, period)
     if len(matches) == 1:
         filing_id = matches[0]
+        document = main_report(cik, filing_id)
+        if not document:
+            # SEC didn't give the report's file list (a passing problem) or the filing has no data
+            # file: this report is skipped with a message, and the rest of the question is still answered
+            return {"status": "not_readable", "year": year, "period": period,
+                    "message": "the report couldn't be read from SEC right now"}
         return {"status": "found", "year": year, "period": period, "filing_id": filing_id,
-                "report_date": report_date(cik, filing_id), "document": main_report(cik, filing_id)}
+                "report_date": report_date(cik, filing_id), "document": document}
     if not matches and int(year) >= date.today().year:
         return {"status": "not_filed_yet", "year": year, "period": period,
                 "message": "the report for this period isn't available yet"}

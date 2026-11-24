@@ -1,70 +1,28 @@
-"""The chart step, after the answer: charts for a change over time or a comparison of companies.
+"""The charts for an answer, built by fixed rules from the values already found: no model is asked.
+The numbers always come from the filings, and the same answer always gets the same chart.
 
-1. chart_values: the found values and the calculation results, each with a name in brackets,
-   e.g. [Apple Inc., revenue, 2024] or [Microsoft Corp, net margin, 2021].
-2. chart_plans: the model reads the question and the names (never the numbers) and describes
-   the charts a financial analyst would draw: none, or one per unit. It decides whether a chart
-   helps, its type, title and unit.
-3. draw: the code draws each plan with the real numbers, so a chart can't show a number that
-   isn't in the filings. It also checks the chart rules again, so they hold every time (periods
-   earliest first, no gaps, no company with one period in a chart over time, a line only for
-   3 or more periods). Each time a check changes the model's plan, a "chart check" line is
-   written to logs/errors.log, to see how often the model doesn't follow a rule.
+What is charted: what the user asked for, the values asked for directly and the calculated values
+(free cash flow, gross margin). Values fetched only to calculate something (operating cash flow and
+capex for free cash flow) aren't charted, and a change between periods isn't a value of its own:
+it's shown as a label on the line.
 
-Tested on 40 questions (WORKFLOW.md, "Charts").
+The rules (agreed with the user, 2026-11-23), one chart per unit (money, percent, per share, ratio):
+- 2 or more periods in a row: a line, one per company and value; periods earliest first
+- 1 period, several companies: bars, one per company (grouped bars for several values)
+- 1 company in 1 period: no chart (bars only compare the same value between companies)
+- periods with a gap (only 2022 and 2025): no chart
+Companies of very different sizes on a line (largest more than 20 times the smallest) get one
+small chart each. Before 2026-11-23 a model planned each chart; with the smaller model the plans
+varied (a muddled or missing chart now and then), so the rules replaced it.
 """
-from itertools import pairwise
-from typing import Literal
 import re
+from itertools import pairwise
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from pydantic import BaseModel
 
-from calculator import names_in, value_name
-from errors import ask_for, log
-
-PROMPT = """Here is a user's question about companies' financial data, and the values that were found to answer it. Each value has a name in square brackets.
-
-Question: {question}
-
-Values:
-{names}
-
-A chart is useful when the question is about a change over time (a value over several periods) or a comparison of companies (the same value for two or more companies). For one value, or several values of one company in one period, return {{"charts": []}}. Put only values with the same unit (money, per share, percent, ratio) on one chart.
-
-A line shows a trend: use it for three or more periods in a row. For two periods in a row, use grouped bars (one bar per period). A change between periods that are not next to each other (for example 2021 and 2024 only) needs no chart. A chart needs at least two values to compare: don't draw a chart with only one value, and leave out a company with only one value in a trend. List periods in time order, earliest first.
-
-Otherwise, describe the chart a financial analyst would draw to answer the question. Choose its type:
-- "line": a value over time (years or quarters), one line per company or value
-- "bar": companies or values compared at one point in time
-- "grouped bar": a few values for a few companies at one point in time, bars side by side
-If the user asks for a type, use that type.
-
-Use only the names above, written exactly as shown. Don't write any numbers.
-
-For each chart, also give the unit of its values: "money", "per share", "percent" or "ratio".
-
-Answer with JSON only, with a list of charts (one chart per unit), or an empty list if no chart is useful:
-{{"charts": [{{"type": "...", "title": "...", "y_axis": "...", "unit": "...", "series": [{{"name": "...", "points": [["label on the x axis", "[value name]"], ...]}}]}}]}}"""
-
-class Series(BaseModel):
-    name: str
-    points: list[list[str]]   # [label on the x axis, [value name]]
-
-
-class Chart(BaseModel):
-    type: Literal["line", "bar", "grouped bar"]
-    title: str
-    y_axis: str
-    unit: Literal["money", "per share", "percent", "ratio"]
-    series: list[Series]
-
-
-class Charts(BaseModel):
-    """The answer to PROMPT: {"charts": [...]}, an empty list when no chart helps."""
-    charts: list[Chart]
-
+from calculator import names_in
+from wording import company_name, plain_period, variable_text
 
 # the look, approved by the user (WORKFLOW.md, "Charts: the look")
 CHART_WIDTH, CHART_HEIGHT = 900, 350   # every chart the same size, whatever the answer above it
@@ -77,40 +35,6 @@ MAX_LINES_WITH_CHANGES = 2        # more lines: the change labels would crowd ea
 LABEL_OFFSET = 16                 # pixels between a change label and its segment
 
 
-def chart_values(values, calculations, metrics):
-    """{name: number} of the found values and the calculation results. A result is named after
-    step 1's calculation and its period: [Microsoft Corp, net margin, 2021]; a change between
-    two periods in a row is named after the later one ([Apple Inc., revenue growth, 2021]),
-    a change over a longer span after both ([Apple Inc., revenue growth, 2020 to 2025])."""
-    named = {value_name(v): v["value"] for v in values if v.get("status") == "found"}
-    for c in calculations:
-        if c.get("status") != "found" or not metrics:
-            continue
-        used = names_in(c["formula"])
-        company = used[0].rsplit(", ", 2)[0]
-        # the calculation from step 1 whose variables the formula uses
-        variables = {name.rsplit(", ", 2)[1].lower() for name in used}
-        metric = next((m for m in metrics if {v.lower() for v in m["variables"]} == variables), metrics[0])
-        periods = sorted({name.rsplit(", ", 2)[2] for name in used}, key=lambda p: period_order(p) or (0, 0))
-        if len(periods) == 1 or in_a_row(periods):
-            period = periods[-1]
-        else:
-            period = f"{periods[0]} to {periods[-1]}"
-        named[f"{company}, {metric['name']}, {period}"] = c["value"]
-    return named
-
-
-def chart_plans(model, question, named):
-    """The model's chart descriptions: a list, empty when no chart helps. Fewer than 2 values
-    means nothing to compare, so the model isn't asked."""
-    if len(named) < 2:
-        return []
-    names = "\n".join(f"[{name}]" for name in named)
-    try:
-        plans = [chart.model_dump() for chart in ask_for(model, PROMPT.format(question=question, names=names), Charts).charts]
-    except ValueError:
-        return []
-    return [plan for plan in plans if plan.get("series")]
 
 
 def period_order(label):
@@ -237,80 +161,106 @@ def style(figure, unit, subplots=False):
     return figure
 
 
-def log_check(question, change):
-    """One 'chart check' line: a code check changed the model's chart plan."""
-    log.info(f"chart check | {change} | question: {question}")
+# the unit of a value from the filings (everything not listed is money), and of a calculated value
+# (the calculate step's type)
+UNIT_OF_VARIABLE = {"EPS Diluted": "per share", "Price": "per share", "Shares Outstanding": "ratio"}
+UNIT_OF_TYPE = {"percent": "percent", "ratio": "ratio", "amount": "money"}
 
 
-def draw(plan, named, question=""):
-    """Draws one chart the model described, with the real numbers from named. Returns None
-    when there's nothing to compare (fewer than 2 values left after the checks).
+def chart_series(state):
+    """What the user asked for, by unit: {unit: {(company, value name): {period: number}}}."""
+    extraction = state.get("extraction", {})
+    asked = set(extraction.get("variables", []))
+    metrics = extraction.get("metrics", [])
+    series = {}
+    for v in state.get("values", []):
+        if v.get("status") == "found" and v["variable"] in asked:
+            key = (company_name(v["company"]), variable_text(v["variable"]))
+            unit = UNIT_OF_VARIABLE.get(v["variable"], "money")
+            series.setdefault(unit, {}).setdefault(key, {})[plain_period(v["period"])] = v["value"]
+    for c in state.get("calculations", []):
+        if c.get("status") != "found" or not metrics:
+            continue
+        used = names_in(c["formula"])
+        if c["formula"].strip() == f"[{used[0]}]":
+            continue   # the "calculation" is one value already found: nothing new to chart
+        if len({name.rsplit(", ", 2)[0] for name in used}) > 1:
+            continue   # compares companies (Nike's revenue / Under Armour's): the value bars already show it
+        periods = {name.rsplit(", ", 2)[2] for name in used}
+        if len(periods) != 1:
+            continue   # a change between periods: a label on the line, not a value of its own
+        # the calculation from step 1 whose variables the formula uses
+        variables = {name.rsplit(", ", 2)[1].lower() for name in used}
+        metric = next((m for m in metrics if {x.lower() for x in m["variables"]} == variables), metrics[0])
+        key = (company_name(used[0].rsplit(", ", 2)[0]), metric["name"].lower())
+        unit = UNIT_OF_TYPE.get(c.get("type"), "money")
+        series.setdefault(unit, {}).setdefault(key, {})[periods.pop()] = c["value"]
+    return series
 
-    Checked in code too, so it holds every time: periods run earliest first; a line is a trend
-    (3 or more periods in a row); 2 periods in a row become grouped bars; periods with a gap
-    get no chart; a company with one value is left out of a chart over time. Lines of companies
-    of very different sizes (largest more than 20 times the smallest) get one small chart each."""
-    unit = plan.get("unit")
-    kind = plan.get("type")
-    groups = []   # (series name, [(label, value)])
-    for series in plan["series"]:
-        # only names of found values: a point the model named that wasn't found is left out
-        points = [(label, named[name.strip("[]")]) for label, name in series["points"] if name.strip("[]") in named]
-        missing = [name for label, name in series["points"] if name.strip("[]") not in named]
-        if missing:
-            log_check(question, f"left out names that weren't found: {', '.join(missing)}")
-        if points and all(period_order(label) for label, value in points):
-            in_order = sorted(points, key=lambda point: period_order(point[0]))
-            if in_order != points:
-                log_check(question, f"sorted the periods of {series['name']}")
-            points = in_order
-            if len(points) < 2:
-                log_check(question, f"left out {series['name']}: only one period")
-                continue
-            if not in_a_row([label for label, value in points]):
-                log_check(question, f"left out {series['name']}: a gap between the periods")
-                continue
-        if points:
-            groups.append((series["name"], points))
-    if sum(len(points) for name, points in groups) < 2:
-        log_check(question, f"no chart for '{plan.get('title')}': fewer than 2 values to compare")
+
+def series_name(key, companies, names):
+    """The name of a line or bar: the company, the value, or both when there are several of each."""
+    company, name = key
+    if len(names) == 1:
+        return company
+    if len(companies) == 1:
+        return name
+    return f"{company}, {name}"
+
+
+def line_chart(groups, unit, companies, names):
+    """2 or more periods in a row: one line per series; a series with a gap or one period is left out.
+    None when no line is left."""
+    lines = []
+    for key, points in groups.items():
+        periods = sorted(points, key=period_order)
+        if len(periods) >= 2 and in_a_row(periods):
+            lines.append((series_name(key, companies, names), periods, [points[p] for p in periods]))
+    if not lines:
         return None
-    if kind == "line" and max(len(points) for name, points in groups) < 3:
-        log_check(question, f"'{plan.get('title')}': a line with 2 periods drawn as grouped bars")
-        kind = "two periods"
+    sizes = [max(abs(v) for v in numbers) for name, periods, numbers in lines]
+    if len(lines) > 1 and min(sizes) > 0 and max(sizes) > 20 * min(sizes):
+        # very different sizes: one small chart per line, each with its own scale
+        figure = make_subplots(rows=1, cols=len(lines), subplot_titles=[name for name, periods, numbers in lines])
+        for n, (name, periods, numbers) in enumerate(lines, 1):
+            figure.add_trace(go.Scatter(x=periods, y=numbers, name=name), row=1, col=n)
+        figure.update_layout(showlegend=False)
+        set_unit(figure, unit)
+        return style(figure, unit, subplots=True)
+    figure = go.Figure([go.Scatter(x=periods, y=numbers, name=name) for name, periods, numbers in lines])
+    set_unit(figure, unit)
+    return style(figure, unit)
 
-    if kind == "line":
-        sizes = [max(abs(v) for label, v in points) for name, points in groups]
-        if len(groups) > 1 and min(sizes) > 0 and max(sizes) > 20 * min(sizes):
-            # very different sizes: one small chart per company, each with its own scale
-            figure = make_subplots(rows=1, cols=len(groups), subplot_titles=[name for name, points in groups])
-            for n, (name, points) in enumerate(groups, 1):
-                figure.add_trace(go.Scatter(x=[label for label, v in points], y=[v for label, v in points], name=name,
-                                            mode="lines+markers"), row=1, col=n)
-            figure.update_layout(showlegend=False)
-            set_unit(figure, unit)
-            return style(figure, unit, subplots=True)
-        figure = go.Figure([go.Scatter(x=[label for label, v in points], y=[v for label, v in points], name=name,
-                                       mode="lines+markers") for name, points in groups])
-    elif kind == "two periods":
-        # one bar per period, side by side for each company
-        periods = [label for label, value in groups[0][1]]
-        figure = go.Figure([go.Bar(x=[name for name, points in groups],
-                                   y=[dict(points).get(period) for name, points in groups], name=period,
-                                   text=[value_text(dict(points)[period], unit) if period in dict(points) else ""
-                                         for name, points in groups], textposition="outside")
-                            for period in periods])
+
+def bar_chart(groups, unit, companies, names):
+    """1 period, several companies: one bar per company, grouped by value when there are several values."""
+    companies = sorted(companies)
+    names = sorted(names)
+    if len(names) == 1:
+        numbers = [next(iter(groups[(company, names[0])].values())) for company in companies]
+        figure = go.Figure([go.Bar(x=companies, y=numbers, text=[value_text(v, unit) for v in numbers],
+                                   textposition="outside")])
     else:
-        # each bar shows its value
-        figure = go.Figure([go.Bar(x=[label for label, v in points], y=[v for label, v in points], name=name,
-                                   text=[value_text(v, unit) for label, v in points], textposition="outside")
-                            for name, points in groups])
-    figure.update_layout(barmode="group")
+        figure = go.Figure()
+        for company in companies:
+            numbers = [next(iter(groups[(company, name)].values()), None) if (company, name) in groups else None
+                       for name in names]
+            figure.add_trace(go.Bar(x=names, y=numbers, name=company, textposition="outside",
+                                    text=[value_text(v, unit) if v is not None else "" for v in numbers]))
+        figure.update_layout(barmode="group")
     set_unit(figure, unit)
     return style(figure, unit)
 
 
 def figures(state):
-    """The charts of a finished question, drawn from the state the chart step saved."""
-    drawn = [draw(plan, state.get("chart_values", {}), state.get("question", "")) for plan in state.get("charts", [])]
+    """The charts for a finished question, by the rules above: a list, empty when no chart fits."""
+    drawn = []
+    for unit, groups in chart_series(state).items():
+        companies = {company for company, name in groups}
+        names = {name for company, name in groups}
+        periods = {period for points in groups.values() for period in points}
+        if len(periods) >= 2:
+            drawn.append(line_chart(groups, unit, companies, names))
+        elif len(companies) >= 2:
+            drawn.append(bar_chart(groups, unit, companies, names))
     return [figure for figure in drawn if figure is not None]

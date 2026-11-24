@@ -1,0 +1,7 @@
+torch==2.8.0
+transformers
+peft
+accelerate
+bitsandbytes
+requests
+beautifulsoup4

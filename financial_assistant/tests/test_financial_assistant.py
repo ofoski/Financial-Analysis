@@ -22,7 +22,6 @@ def quiet_log(monkeypatch):
     quiet.addHandler(logging.NullHandler())
     quiet.propagate = False
     monkeypatch.setattr(errors, "log", quiet)
-    monkeypatch.setattr(charts, "log", quiet)
     monkeypatch.setattr(errors, "WAITS", (0, 0))
 
 
@@ -92,6 +91,22 @@ def test_fallback_model():
     assert (first.calls, second.calls) == (1, 1)
 
 
+def test_accounts_model():
+    """3b. When one account's daily limit is used up (429), the next account answers at once, and the
+    used-up account is skipped on the next call. When every account is used up, the error is a usage
+    limit, so it isn't retried and the backup model answers."""
+    first, second = FakeModel([RATE_LIMIT]), FakeModel()
+    model = errors.AccountsModel([first, second])
+    assert model.invoke("x") == "ok"
+    assert model.invoke("x") == "ok"
+    assert (first.calls, second.calls) == (1, 2)
+
+    model = errors.AccountsModel([FakeModel([RATE_LIMIT]), FakeModel([RATE_LIMIT])])
+    with pytest.raises(errors.AllAccountsUsedUp) as used_up:
+        model.invoke("x")
+    assert errors.error_kind(used_up.value) == "usage limit"
+
+
 def test_check_formula():
     """4. Before a formula written by the model is calculated, it is checked: it may only use
     values that were found, numbers and + - * / ( ). One safe formula must be accepted,
@@ -127,17 +142,11 @@ def test_add_up():
     assert add_up([], candidates) is None
 
 
-def line_plan(points_by_company):
-    """A made-up line chart plan for tests 7 and 8: {company: [period, ...]}."""
-    return {"type": "line", "unit": "money", "title": "t", "series": [
-        {"name": company, "points": [[period, f"[{company}, revenue, {period}]"] for period in periods]}
-        for company, periods in points_by_company.items()]}
-
-
-def values_for(points_by_company):
-    """Made-up values for the points of line_plan."""
-    return {f"{company}, revenue, {period}": 100.0 + i for company, periods in points_by_company.items()
-            for i, period in enumerate(periods)}
+def revenue_state(points_by_company):
+    """A made-up finished question for tests 7 and 8: the revenue asked for, {company: [period, ...]}."""
+    values = [{"company": company, "variable": "Revenue", "period": f"FY {period}", "value": 100.0 + i, "status": "found"}
+              for company, periods in points_by_company.items() for i, period in enumerate(periods)]
+    return {"extraction": {"variables": ["Revenue"], "metrics": []}, "values": values, "calculations": []}
 
 
 def test_chart_periods():
@@ -146,26 +155,25 @@ def test_chart_periods():
     assert not charts.in_a_row(["2021", "2024"])
     assert charts.in_a_row(["Q1 2025", "Q2 2025", "Q3 2025"])
 
-    points = {"Apple": ["2024", "2022", "2023"]}
-    figure = charts.draw(line_plan(points), values_for(points))
+    figure = charts.figures(revenue_state({"Apple": ["2024", "2022", "2023"]}))[0]
     assert list(figure.data[0].x) == ["2022", "2023", "2024"]
 
-    points = {"Apple": ["2021", "2024"]}
-    assert charts.draw(line_plan(points), values_for(points)) is None
+    assert charts.figures(revenue_state({"Apple": ["2021", "2024"]})) == []
 
 
-def test_chart_checks():
-    """8. A company with one year is left out; 2 years become bars; one value gives no chart."""
-    points = {"Apple": ["2022", "2023", "2024"], "Neolara": ["2024"]}
-    figure = charts.draw(line_plan(points), values_for(points))
+def test_chart_rules():
+    """8. The chart rules: a company with one year is left out of a line; 2 years in a row are a line;
+    one year of several companies is bars; one company in one year gets no chart."""
+    figure = charts.figures(revenue_state({"Apple": ["2022", "2023", "2024"], "Neolara": ["2024"]}))[0]
     assert [trace.name for trace in figure.data] == ["Apple"]
 
-    points = {"Apple": ["2023", "2024"], "Nike": ["2023", "2024"]}
-    figure = charts.draw(line_plan(points), values_for(points))
+    figure = charts.figures(revenue_state({"Apple": ["2023", "2024"], "Nike": ["2023", "2024"]}))[0]
+    assert {trace.type for trace in figure.data} == {"scatter"}
+
+    figure = charts.figures(revenue_state({"Apple": ["2024"], "Nike": ["2024"]}))[0]
     assert {trace.type for trace in figure.data} == {"bar"}
 
-    points = {"Apple": ["2024"]}
-    assert charts.draw(line_plan(points), values_for(points)) is None
+    assert charts.figures(revenue_state({"Apple": ["2024"]})) == []
 
 
 def test_chart_labels():

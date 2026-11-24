@@ -6,42 +6,39 @@ Each browser tab is its own conversation (its own chat ID), so follow-up
 questions ("and 2023?") work inside it, and "New chat" starts a new one.
 
 Under each answer, a closed "Details" section shows each value with its
-period, the tags it came from and a link to the report on SEC, and the time
-of each step. Charts (charts.py) are made only when the user asks for one; otherwise, when
+period, the tags it came from and a link to the report on SEC. Charts (charts.py) are made only when the user asks for one; otherwise, when
 there are values to compare, a message after the answer asks "Would you like to see this as
 a chart?" with a "Yes, show chart" option.
 
-Run: python app.py, then open the address it prints. By default it uses Gemma 4 31B on
-Hugging Face (needs HF_TOKEN), with NVIDIA as backup (needs NVIDIA_API_KEY). To use
-another model:  python app.py --provider ollama --model <model name> --no-backup
+Run: python app.py, then open the address it prints. By default it uses Gemma 4 26B on
+Cloudflare (needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, plus _2, _3, _4 for more
+accounts). When every account's daily amount is used up, users are told to try again tomorrow.
 """
 import argparse
+import time
 from datetime import date
 
 import gradio as gr
 
+import monitoring
 from errors import MESSAGES, error_kind, log_error
-from extractor import BACKUP_MODEL, MAIN_MODEL, app_model
-from charts import chart_plans, chart_values, figures
-from graph import CHART_QUESTION, build_graph, new_chat_id, saved
+from extractor import MAIN_MODEL, app_model
+from charts import figures
+from graph import CHART_QUESTION, build_graph, new_chat_id
 from wording import company_name, long_date, money
 
 
 
-def choose_models():
-    """The models chosen when starting the app; without options, MAIN_MODEL and BACKUP_MODEL."""
+def choose_model():
+    """The model chosen when starting the app; without options, MAIN_MODEL (Cloudflare)."""
     parser = argparse.ArgumentParser(description="The financial assistant chat.")
-    parser.add_argument("--provider", default=MAIN_MODEL[0], help="huggingface, nvidia or ollama")
-    parser.add_argument("--model", default=MAIN_MODEL[1])
-    parser.add_argument("--backup-provider", default=BACKUP_MODEL[0])
-    parser.add_argument("--backup-model", default=BACKUP_MODEL[1])
-    parser.add_argument("--no-backup", action="store_true", help="use only the main model")
+    parser.add_argument("--model", default=MAIN_MODEL[1], help="a Cloudflare Workers AI model")
     args, _ = parser.parse_known_args()
-    backup = None if args.no_backup else (args.backup_provider, args.backup_model)
-    return (args.provider, args.model), backup
+    return (MAIN_MODEL[0], args.model)
 
 
-MODEL = app_model(*choose_models())
+MODEL = app_model(choose_model())
+MODEL_NAME = choose_model()[1].split("/")[-1]   # e.g. gemma-4-26b-a4b-it, saved by monitoring
 GRAPH = build_graph(MODEL)
 
 # what the chat shows while the step after each finished step runs
@@ -55,10 +52,7 @@ NEXT_STEP = {
 }
 # the step that runs after each finished step, to name the step that failed in the log
 FOLLOWING = {"rewrite": "extract", "extract": "resolve", "resolve": "format_layer", "format_layer": "values",
-             "values": "calculate", "calculate": "answer", "answer": "chart"}
-STEP_NAMES = {"rewrite": "Understand the follow-up", "extract": "Read the question", "resolve": "Find companies and reports",
-              "format_layer": "Check what applies", "values": "Read the values", "calculate": "Calculate",
-              "answer": "Write the answer", "chart": "Plan the chart"}
+             "values": "calculate", "calculate": "answer"}
 
 # one text size for the whole chat (questions, answers and details), a little smaller than Gradio's default
 # Gradio's footer ("Use via API · Built with Gradio · Settings") is hidden
@@ -70,6 +64,11 @@ footer { display: none !important; }
 #chat .message.user, #chat .message.bot { border: none !important; box-shadow: none !important;
                                           background: transparent !important; }
 #chat .user, #chat .user * { font-weight: 600 !important; }
+/* the tag names in the details table: smaller, and wrapped, so a long tag doesn't squeeze the other columns */
+#chat table code { font-size: 11px !important; white-space: normal !important; overflow-wrap: anywhere; }
+/* column names stay on one line, and other cells break only between words */
+#chat table th { white-space: nowrap !important; }
+#chat table td { word-break: normal !important; overflow-wrap: normal !important; }
 """
 
 EXAMPLES = [
@@ -98,7 +97,8 @@ def amount(value):
 
 
 def details(state):
-    """The details under an answer, as Markdown: the values, the calculations and the time per step."""
+    """The details under an answer, as Markdown: the values and the calculations. The time per step
+    isn't shown to the user (it stays in state["seconds"], for monitoring)."""
     links = {}
     for company, filing in state.get("filings", []):
         links[(company["name"], f"{filing['period']} {filing['year']}")] = report_link(company, filing)
@@ -115,10 +115,18 @@ def details(state):
     if state.get("calculations"):
         text += "\n\n**Calculations**\n\n" + "\n".join(
             f"- {c['formula']} = {c.get('text') or c.get('message')}" for c in state["calculations"])
-    steps = ", ".join(f"{STEP_NAMES.get(name, name)} {seconds:.1f}s" for name, seconds in state.get("seconds", {}).items())
-    total = sum(state.get("seconds", {}).values())
-    text += f"\n\n**Time:** {total:.1f}s ({steps})"
     return text
+
+
+def record(chat_id, message, started, status, answer, error=None):
+    """Saves the finished turn in the monitoring database (monitoring.py). Saving never breaks
+    the answer: a problem here only goes to logs/errors.log."""
+    try:
+        state = GRAPH.get_state({"configurable": {"thread_id": chat_id}}).values
+        monitoring.record_question(chat_id, message, started, state, status, answer,
+                                   MODEL_NAME, error)
+    except Exception as problem:  # noqa: BLE001
+        log_error(error_kind(problem), problem, message, "monitoring", 1)
 
 
 def respond(message, chat, chat_id):
@@ -135,6 +143,7 @@ def respond(message, chat, chat_id):
     config = {"configurable": {"thread_id": chat_id}}
     steps = []
     chart_asked = False
+    started = time.time()
     try:
         for update in GRAPH.stream({"message": message, "today": date.today().isoformat(), "seconds": {}},
                                    config, stream_mode="updates"):
@@ -149,11 +158,13 @@ def respond(message, chat, chat_id):
                 yield chat, "", chat_id
                 chat = chat[:-1] + last_answer_charts(chat_id)
                 yield chat, "", chat_id
+                record(chat_id, message, started, "chart", "(the chart of the previous answer)")
                 return
             if step == "rewrite" and update["rewrite"].get("reply_only"):
                 # the rewrite step replied to the user (no new answer needed, or the message isn't clear)
                 chat[-1] = {"role": "assistant", "content": update["rewrite"]["answer"]}
                 yield chat, "", chat_id
+                record(chat_id, message, started, "reply", update["rewrite"]["answer"])
                 return
             if step == "extract":
                 chart_asked = update["extract"]["extraction"].get("chart") == "yes"
@@ -173,6 +184,8 @@ def respond(message, chat, chat_id):
         log_error(kind, error, message, failed_step, getattr(error, "tries", 1))
         chat[-1] = {"role": "assistant", "content": MESSAGES[kind]}
         yield chat, "", chat_id
+        # status: the error's kind (usage limit, unavailable, rate limit or other), as in errors.log
+        record(chat_id, message, started, kind, MESSAGES[kind], f"{failed_step}: {type(error).__name__}: {error}")
         return
 
     state = GRAPH.get_state(config).values
@@ -186,8 +199,10 @@ def respond(message, chat, chat_id):
             log_error(error_kind(error), error, message, "chart", 1)
     if "values" in steps and state.get("values"):
         chat.append({"role": "assistant", "content": details(state),
-                     "metadata": {"title": "Details: values, sources and time", "status": "done"}})
+                     "metadata": {"title": "Details: values and sources", "status": "done"}})
     yield chat, "", chat_id
+    record(chat_id, message, started, "missing information" if state.get("missing") else "answered",
+           state.get("answer", ""))
 
 
 SHOW_CHART = "📈 Yes, show chart"
@@ -233,14 +248,12 @@ def show_chart(chat, chat_id, selected: gr.SelectData):
 
 
 def last_answer_charts(chat_id):
-    """The chart messages for the last answer, made by the same chart step as a question that asks
-    for a chart (charts.py), or a short note when no chart helps."""
+    """The chart messages for the last answer, by the chart rules (charts.figures), or a short note
+    when no chart fits."""
     state = GRAPH.get_state({"configurable": {"thread_id": chat_id}}).values
     drawn = []
     try:
-        named = chart_values(state["values"], state.get("calculations", []), state["extraction"]["metrics"])
-        plans = saved("chart", [state["question"], named], lambda: chart_plans(MODEL, state["question"], named))
-        drawn = figures({**state, "charts": plans, "chart_values": named})
+        drawn = figures(state)
     except Exception as error:  # noqa: BLE001
         log_error(error_kind(error), error, state.get("question", ""), "chart", getattr(error, "tries", 1))
     return ([{"role": "assistant", "content": gr.Plot(figure)} for figure in drawn] or

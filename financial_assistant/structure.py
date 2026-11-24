@@ -146,9 +146,12 @@ def base_tag(candidate):
     return candidate.split(" (")[0]
 
 
-def structured_list(candidates, cik, filing_id):
+def structured_list(candidates, cik, filing_id, name_prefix=""):
     """The candidate list as text: industry, then each tag with its plain name,
-    parts indented under their total."""
+    parts indented under their total. name_prefix is written before each plain
+    name: the tag step uses 'simple name = ', so the model reads the name as a
+    description of the tag, not as an answer (it stopped writing "Total assets"
+    for Assets: Total Assets cases 89 -> 94 of 96, 2026-11-23)."""
     parents, names = filing_structure(cik, filing_id)
     in_list = {base_tag(c) for c in candidates}
 
@@ -173,7 +176,7 @@ def structured_list(candidates, cik, filing_id):
         member = candidate[len(base_tag(candidate)):].strip()
         if name and member:
             name = f"{name} {member}"
-        text = f'{sign}{candidate} | "{name}"' if name else f"{sign}{candidate}"
+        text = f'{sign}{candidate} | {name_prefix}"{name}"' if name else f"{sign}{candidate}"
         fasb = definition(base_tag(candidate))
         if fasb:
             text += f" | FASB: {fasb['definition']}"

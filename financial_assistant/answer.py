@@ -14,9 +14,11 @@ ANSWER_PROMPT = """Answer the user's question using only the results below. Don'
 
 Rules:
 - Answer in a natural, conversational way. Refer to each company by its legal name and ticker exactly as shown in the results, for example "Alphabet Inc. (GOOGL)", even if the question spells the name differently.
-- Refer to each period the same way the question does (for example "2024", "FY 2024" or "Q3 2024"), and add its date in brackets, for example "(fiscal year ended May 31, 2025)".
+- Refer to each period the same way the question does (for example "2024", "FY 2024" or "Q3 2024"), and add its date in brackets only the first time the period is mentioned, for example "(fiscal year ended May 31, 2025)".
 - Write numbers in a readable way, for example $11.5 billion or $4.2 million. Show ratios that are percentages (like a margin) as a percentage.
 - Every result was calculated because the question needs it: include each one in the answer.
+- A result that compares two periods (a growth or change) is the change from the earlier period to the later one: mention it with the later period and name both, for example "a decrease of 8.7% from 2022 to 2023". Never describe it as a change compared to a period the results don't include.
+- When the answer has several periods or companies, put each on its own line in a short list, with its changes on the same line.
 - If something isn't available, say so with the reason shown.
 - If a company has several share classes, give the total and the classes.
 - If a result isn't meaningful (for example a P/E ratio with negative earnings), say so.

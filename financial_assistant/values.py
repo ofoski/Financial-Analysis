@@ -26,6 +26,7 @@ from xbrl_method import (  # noqa: E402
 )
 
 import cache  # noqa: E402
+from monitoring import note_cache_hit  # noqa: E402
 from errors import ask_for  # noqa: E402
 from structure import structured_list  # noqa: E402
 from tag_prompt import STATEMENT_BY_VARIABLE, make_structured_tag_prompt  # noqa: E402
@@ -241,6 +242,7 @@ def get_value(model, company, filing, variable):
     key = f"value:{filing['filing_id']}:{filing['report_date']}:{variable}:{cache.PROMPT_VERSION}"
     saved = cache.get(key)
     if saved is not None:
+        note_cache_hit()   # monitoring: this value reused a saved result
         return saved
     result = find_value(model, company, filing, variable)
     if result.get("status") in ("found", "not_found"):
@@ -280,8 +282,9 @@ def find_value_in_report(model, company, filing, variable):
         return result
 
     # the candidate list with the industry, plain English names and grouping (structure.py),
-    # and the sign of each line's amount
-    text = add_signs(structured_list(list(candidates), company["cik"], filing["filing_id"]), candidates)
+    # and the sign of each line's amount; each plain name is marked 'simple name = '
+    text = add_signs(structured_list(list(candidates), company["cik"], filing["filing_id"],
+                                     name_prefix="simple name = "), candidates)
     tags = read_tags(model, make_structured_tag_prompt(text, variable))
     value = add_up(tags, candidates)
     result["tags"] = tags

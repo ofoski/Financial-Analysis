@@ -6,12 +6,14 @@ RetryingModel: wraps the model, so every step's model.invoke() tries again
     after a temporary error (a rate limit, or the model being unavailable):
     it waits 2 s, then 5 s, so 3 tries in all. Other errors aren't retried.
 MESSAGES: the text the user sees for each kind.
-FallbackModel: two models, the second used when a call to the first still fails (Hugging Face first, NVIDIA second).
+AccountsModel: the same model on several accounts, the next one used when one's daily limit is used up (Cloudflare).
+FallbackModel: two models, the second used when a call to the first still fails (not used by the app now).
 ask_for: asks the model with a JSON schema: the provider makes the answer follow its shape.
 log_error: writes the full error to logs/errors.log, for the developer.
 """
 import logging
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -19,7 +21,7 @@ import httpx
 MESSAGES = {
     "rate limit": "The assistant is receiving many requests right now. Please try again in a minute.",
     "unavailable": "The assistant can't reach its language model at the moment. Please try again shortly.",
-    "usage limit": "The assistant has reached its usage limit for now. Please try again later.",
+    "usage limit": "Today's usage limit has been reached. Please try again tomorrow.",
     "other": "Something went wrong while answering. Please try again.",
 }
 TEMPORARY = ("rate limit", "unavailable")  # the kinds worth trying again
@@ -42,13 +44,13 @@ def error_kind(error):
     status = getattr(error, "status_code", None)
     text = str(error).lower()
     if status == 402 or "usage credits" in text:
-        return "usage limit"   # payment needed: the free use is used up (Ollama: "Add usage credits")
+        return "usage limit"   # payment needed: the free use is used up (e.g. "Add usage credits")
     if status == 429 or "too many requests" in text or "rate limit" in text:
         if any(word in text for word in ("quota", "daily", "usage", "limit exceeded")):
             return "usage limit"
         return "rate limit"
     if status in (500, 502, 503, 504, 529) or "overloaded" in text or "[529]" in text:
-        return "unavailable"   # 529: "Service temporarily overloaded" (NVIDIA)
+        return "unavailable"   # 529: "Service temporarily overloaded"
     if isinstance(error, (ConnectionError, TimeoutError, httpx.TransportError)):
         return "unavailable"
     if "failed to connect" in text or "connection error" in text or "timed out" in text or "connection refused" in text:
@@ -65,6 +67,49 @@ def log_error(kind, error, question, step, tries):
     """One entry in logs/errors.log for a question that failed."""
     log.error(f"{kind} | status {status_of(error)} | step: {step} | tries: {tries}\n"
               f"  question: {question}\n  error: {type(error).__name__}: {error}")
+
+
+class AllAccountsUsedUp(Exception):
+    """Every account's daily allowance is used up. A 429 whose text says 'daily ... usage', so
+    error_kind calls it a usage limit: it isn't retried, and the user is told to try again tomorrow."""
+    status_code = 429
+
+    def __init__(self):
+        super().__init__("429: the daily usage of every Cloudflare account is used up until 00:00 UTC")
+
+
+class AccountsModel:
+    """The same model on several accounts (Cloudflare: 10,000 free Neurons a day each), used in
+    order. When an account answers 429 (its Neurons are used up), the call goes to the next account
+    at once, and that account is skipped until the next reset (00:00 UTC), so the user never sees
+    the limit. When every account is used up, AllAccountsUsedUp is raised. Other errors are raised
+    as they are, for RetryingModel. used_up is shared with the with-schema copies of the model."""
+
+    def __init__(self, models, used_up=None):
+        self.models = models
+        self.used_up = {} if used_up is None else used_up   # {account number: UTC date it ran out}
+
+    def invoke(self, prompt):
+        today = datetime.now(timezone.utc).date()
+        for number, model in enumerate(self.models, 1):
+            if self.used_up.get(number) == today:
+                continue
+            try:
+                return model.invoke(prompt)
+            except Exception as error:
+                if status_of(error) != 429:
+                    raise
+                self.used_up[number] = today
+                log.warning(f"account {number} used up for today (429), using the next account")
+        raise AllAccountsUsedUp
+
+    def with_structured_output(self, schema, **options):
+        """Every account's model with the schema, sharing the record of used-up accounts."""
+        return AccountsModel([model.with_structured_output(schema, **options) for model in self.models],
+                             self.used_up)
+
+    def __getattr__(self, name):
+        return getattr(self.models[0], name)
 
 
 class RetryingModel:

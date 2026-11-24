@@ -28,7 +28,7 @@ Values:
 
 What the question asks to calculate (from reading the question): {metrics}
 
-Write formulas for these calculations, and only for these. Use only the names above, written exactly as shown, numbers, + - * / and parentheses. Give ratios and growth as plain ratios: don't multiply by 100.
+Write formulas for these calculations, and only for these. Use only the names above, written exactly as shown, numbers, + - * / and parentheses. Write every name in square brackets [ ], exactly as above; round brackets ( ) are only for grouping, for example ([A] - [B]) / [A]. Give ratios and growth as plain ratios: don't multiply by 100.
 
 Write each calculation for every company and period it applies to. When a calculation is a change or growth and the values cover a series of periods, a financial analyst looks at the change from each period to the next and over the whole span.
 

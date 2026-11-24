@@ -16,6 +16,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 import cache
+from monitoring import note_cache_hit
 from errors import ask_for
 
 from structure import industry, structured_list
@@ -76,6 +77,8 @@ def not_applicable(model, company, filing, variables):
     saved = cache.get(key)
     if saved is None:
         saved = cache.put(key, ask_format(model, company, filing))
+    else:
+        note_cache_hit()   # monitoring: this step reused a saved result
     return {v: saved["format"] for v in asked if v in saved["not_part"]}
 
 
