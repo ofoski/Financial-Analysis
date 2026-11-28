@@ -6,6 +6,7 @@ pydantic
 requests
 beautifulsoup4
 httpx
+huggingface_hub
 yfinance
 plotly
 pytest

@@ -10,7 +10,6 @@ steps:     4 rows per question, one per measure (input tokens, output tokens, se
            answer). The output row holds what each step produced.
 """
 import os
-import shutil
 import sqlite3
 import threading
 import time
@@ -24,10 +23,11 @@ from errors import log
 
 FILE = Path(__file__).parent / "logs" / "monitoring.sqlite"
 KEEP_DAYS = 90
-# on the Hugging Face Space, the folder where a private Storage Bucket is mounted (e.g. /data): the database
-# is copied there after each question and back when the app starts, because the Space's own disk is wiped
-# when it sleeps or restarts. SQLite itself always works on the local disk. Not set on your computer: no copies.
-BUCKET_DIR = os.environ.get("MONITORING_BUCKET_DIR")
+# the private Hugging Face Storage Bucket that keeps the database (e.g. "Ofoski/financial-assistant-monitoring"):
+# on Render the app's disk is wiped when it sleeps or restarts, so the database is uploaded there after each
+# question and downloaded when the app starts. HF_TOKEN must be a token that can write to the bucket.
+# SQLite itself always works on the local disk. Not set on your computer: nothing is uploaded.
+BUCKET = os.environ.get("MONITORING_BUCKET")
 _copy_lock = threading.Lock()
 
 _calls = {}                   # {chat ID: [one dict per model call of the question running in that chat]}
@@ -214,29 +214,30 @@ def save_question(question, rows):
             'INSERT INTO steps (id, measure, rewrite, extract, resolve, format_layer, "values", calculate, answer) '
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [[question_id, measure] + [values.get(step) for step in STEPS] for measure, values in rows.items()])
-    copy_to_bucket()
+    # uploaded in the background, so the user doesn't wait for it
+    threading.Thread(target=copy_to_bucket, daemon=True).start()
     return question_id
 
 
 def restore_from_bucket():
-    """When the app starts: the database saved in the bucket is copied back to the local disk, so the
-    history continues after the Space slept or restarted. Nothing happens without a bucket folder."""
-    if not BUCKET_DIR:
+    """When the app starts: the database saved in the bucket is downloaded to the local disk, so the
+    history continues after the app slept or restarted. Nothing happens without a bucket setting."""
+    if not BUCKET:
         return
-    saved = Path(BUCKET_DIR) / FILE.name
+    from huggingface_hub import HfApi
     try:
-        if saved.exists():
-            FILE.parent.mkdir(exist_ok=True)
-            shutil.copyfile(saved, FILE)
-    except OSError as error:
-        log.warning(f"monitoring | couldn't copy the database from the bucket: {error}")
+        FILE.parent.mkdir(exist_ok=True)
+        HfApi().download_bucket_files(BUCKET, [(FILE.name, FILE)])
+    except Exception as error:
+        log.warning(f"monitoring | couldn't download the database from the bucket: {error}")
 
 
 def copy_to_bucket():
-    """After a question is saved: a consistent copy of the database (SQLite's own backup) is written
-    next to it, then copied into the bucket folder in one go. A failure is only logged."""
-    if not BUCKET_DIR:
+    """After a question is saved: a consistent copy of the database (SQLite's own backup) is made,
+    then uploaded to the bucket. A failure is only logged."""
+    if not BUCKET:
         return
+    from huggingface_hub import HfApi
     try:
         with _copy_lock:
             snapshot = FILE.with_suffix(".copy")
@@ -246,8 +247,6 @@ def copy_to_bucket():
             finally:
                 source.close()
                 target.close()
-            temporary = Path(BUCKET_DIR) / (FILE.name + ".tmp")
-            shutil.copyfile(snapshot, temporary)
-            os.replace(temporary, Path(BUCKET_DIR) / FILE.name)
-    except (OSError, sqlite3.Error) as error:
-        log.warning(f"monitoring | couldn't copy the database to the bucket: {error}")
+            HfApi().batch_bucket_files(BUCKET, add=[(snapshot, FILE.name)])
+    except Exception as error:
+        log.warning(f"monitoring | couldn't upload the database to the bucket: {error}")
