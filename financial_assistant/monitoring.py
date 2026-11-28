@@ -224,11 +224,14 @@ def restore_from_bucket():
     history continues after the app slept or restarted. Nothing happens without a bucket setting."""
     if not BUCKET:
         return
+    import httpx
     from huggingface_hub import HfApi
+    from huggingface_hub.errors import HfHubHTTPError
     try:
         FILE.parent.mkdir(exist_ok=True)
         HfApi().download_bucket_files(BUCKET, [(FILE.name, FILE)])
-    except Exception as error:
+    # a file problem, a network problem, or Hugging Face refusing (e.g. a wrong token or bucket name)
+    except (OSError, httpx.HTTPError, HfHubHTTPError) as error:
         log.warning(f"monitoring | couldn't download the database from the bucket: {error}")
 
 
@@ -237,7 +240,9 @@ def copy_to_bucket():
     then uploaded to the bucket. A failure is only logged."""
     if not BUCKET:
         return
+    import httpx
     from huggingface_hub import HfApi
+    from huggingface_hub.errors import HfHubHTTPError
     try:
         with _copy_lock:
             snapshot = FILE.with_suffix(".copy")
@@ -248,5 +253,6 @@ def copy_to_bucket():
                 source.close()
                 target.close()
             HfApi().batch_bucket_files(BUCKET, add=[(snapshot, FILE.name)])
-    except Exception as error:
+    # a file or database problem, a network problem, or Hugging Face refusing the upload
+    except (OSError, sqlite3.Error, httpx.HTTPError, HfHubHTTPError) as error:
         log.warning(f"monitoring | couldn't upload the database to the bucket: {error}")
