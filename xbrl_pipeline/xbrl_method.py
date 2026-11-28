@@ -29,6 +29,7 @@ import time
 
 import requests
 from bs4 import BeautifulSoup
+from bs4.filter import ElementFilter
 
 HEADERS = {"User-Agent": "Research research@example.com"}
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{}.json"
@@ -42,6 +43,18 @@ SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{}.json"
 _soup_cache = {}
 _10q_list_cache = {}
 _10k_list_cache = {}
+
+
+class NeededTags(ElementFilter):
+    """Keeps only the parts of a report the code reads: the numbers (ix:nonfraction), their
+    periods (contexts) and the fiscal year/period labels. The rest (text, tables, styling)
+    is skipped, so a report takes about 20 MB of memory instead of about 85 MB. Checked on
+    the 35 test questions: the same candidates and tag prompts as with the full report."""
+
+    def allow_tag_creation(self, nsprefix, name, attrs):
+        if name == "ix:nonfraction" or name.endswith(":context"):
+            return True
+        return name == "ix:nonnumeric" and "documentfiscal" in (attrs or {}).get("name", "").lower()
 
 
 def fetch_xbrl_soup(cik_int, accession_nodash, main_htm_filename):
@@ -59,7 +72,7 @@ def fetch_xbrl_soup(cik_int, accession_nodash, main_htm_filename):
         try:
             resp = requests.get(url, headers=HEADERS, timeout=30)
             resp.raise_for_status()
-            soup = BeautifulSoup(resp.text, "html.parser")
+            soup = BeautifulSoup(resp.text, "html.parser", parse_only=NeededTags())
             _soup_cache[cache_key] = soup
             return soup
         except requests.exceptions.RequestException:

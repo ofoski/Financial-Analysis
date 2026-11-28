@@ -52,7 +52,7 @@ from formats import not_applicable, not_applicable_result
 from resolver import ask_official_name, choose_company, find_company, find_filing
 from rewrite import rewrite_question
 from tag_prompt import STATEMENT_BY_VARIABLE
-from values import get_candidates, get_value
+from values import forget_reports, get_candidates, get_value
 
 # asked after an answer when a chart could help and the user didn't ask for one; it's part of the
 # conversation memory, so the rewrite step understands the user's reply to it
@@ -197,6 +197,7 @@ def build_graph(model):
                 return not_applicable_result(company, filing, variable, skip[variable])
             return get_value(model, company, filing, variable)
         results = in_parallel(one_value, jobs)
+        forget_reports()   # the reports were only needed to read the values; their results are in the cache
         return {"values": results, "seconds": timed(state, "values", start)}
 
     def calculate_node(state):

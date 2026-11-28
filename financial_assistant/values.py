@@ -22,7 +22,8 @@ REPO_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(REPO_ROOT / "xbrl_pipeline"))
 from collect_statement_xbrl import collect_statement_candidates  # noqa: E402
 from xbrl_method import (  # noqa: E402
-    _fact_value, build_context_map, fetch_xbrl_soup, find_annual_period, find_cumulative_period, find_quarter_period,
+    _fact_value, _soup_cache, build_context_map, fetch_xbrl_soup, find_annual_period, find_cumulative_period,
+    find_quarter_period,
 )
 
 import cache  # noqa: E402
@@ -32,6 +33,12 @@ from structure import structured_list  # noqa: E402
 from tag_prompt import STATEMENT_BY_VARIABLE, make_structured_tag_prompt  # noqa: E402
 
 _candidates = {}  # (filing ID, column date, statement) -> {tag name: value}
+
+
+def forget_reports():
+    """Drops the parsed reports from memory once a question's values are read. Only the small
+    results are needed later, and they are saved in the cache (cache.py)."""
+    _soup_cache.clear()
 
 
 def get_candidates(company, filing, statement):

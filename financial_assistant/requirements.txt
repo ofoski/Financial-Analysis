@@ -4,7 +4,7 @@ langgraph
 langchain-openai
 pydantic
 requests
-beautifulsoup4
+beautifulsoup4>=4.13
 httpx
 huggingface_hub
 yfinance
