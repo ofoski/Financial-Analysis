@@ -31,9 +31,12 @@ LOG_FILE = Path(__file__).parent / "logs" / "errors.log"
 LOG_FILE.parent.mkdir(exist_ok=True)
 log = logging.getLogger("financial_assistant")
 if not log.handlers:
-    handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S"))
-    log.addHandler(handler)
+    # the same lines go to the file and to the console; on the Hugging Face Space the console is the
+    # Logs tab, the only place they can be read there (the Space's files are wiped on restart)
+    form = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
+    for handler in (logging.FileHandler(LOG_FILE, encoding="utf-8"), logging.StreamHandler()):
+        handler.setFormatter(form)
+        log.addHandler(handler)
     log.setLevel(logging.INFO)
 
 
@@ -66,7 +69,19 @@ def status_of(error):
 def log_error(kind, error, question, step, tries):
     """One entry in logs/errors.log for a question that failed."""
     log.error(f"{kind} | status {status_of(error)} | step: {step} | tries: {tries}\n"
-              f"  question: {question}\n  error: {type(error).__name__}: {error}")
+              f"  question: {question}\n  error: {type(error).__name__}: {error}{cause_text(error)}")
+
+
+def cause_text(error):
+    """The errors underneath one, e.g. a "Connection error" caused by a timeout or a refused connection,
+    as extra lines: '  cause: ConnectTimeout: ...'. Empty when there's none."""
+    lines, seen = [], set()
+    cause = error.__cause__ or error.__context__
+    while cause is not None and id(cause) not in seen and len(lines) < 5:
+        seen.add(id(cause))
+        lines.append(f"\n  cause: {type(cause).__name__}: {cause}")
+        cause = cause.__cause__ or cause.__context__
+    return "".join(lines)
 
 
 class AllAccountsUsedUp(Exception):
@@ -130,7 +145,7 @@ class RetryingModel:
                     raise
                 # a retry that may still work: noted, so you can see how close the limits are
                 log.warning(f"{kind} | status {status_of(error)} | try {attempt + 1} failed, "
-                            f"retrying in {WAITS[attempt]} s | {type(error).__name__}: {error}")
+                            f"retrying in {WAITS[attempt]} s | {type(error).__name__}: {error}{cause_text(error)}")
                 time.sleep(WAITS[attempt])
 
     def with_schema(self, schema):

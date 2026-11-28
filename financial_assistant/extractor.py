@@ -8,6 +8,7 @@ is asked once more.
 
 The model runs on Cloudflare Workers AI (get_model), on several accounts.
 """
+import json
 import os
 from datetime import date
 from typing import Literal
@@ -74,11 +75,25 @@ def cloudflare_model(model_name, ending):
     """One Cloudflare account's model. Its account ID and token are read from the
     CLOUDFLARE_ACCOUNT_ID<ending> and CLOUDFLARE_API_TOKEN<ending> settings, never written
     in the code. Gemma 4 thinks by default; thinking is switched off, as in the tests."""
+    import httpx
     from langchain_openai import ChatOpenAI
     account = os.environ.get(f"CLOUDFLARE_ACCOUNT_ID{ending}", "").strip()
-    return ChatOpenAI(model=model_name, base_url=f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1",
+    # no connection is kept open between calls: on the Hugging Face Space, an idle kept-open connection
+    # was dropped by the network after a few minutes, and the next call waited 45 s for a "Connection error"
+    fresh_connections = httpx.Client(timeout=TIMEOUT, limits=httpx.Limits(max_keepalive_connections=0))
+    base_url, name, headers = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1", model_name, None
+    gateway = os.environ.get(f"CLOUDFLARE_GATEWAY{ending}", "").strip()
+    if gateway:
+        # through the account's AI Gateway (a different address): from the Hugging Face Space, api.cloudflare.com
+        # cut the connection during the handshake. The gateway needs its own token, CLOUDFLARE_GATEWAY_TOKEN<ending>
+        base_url = f"https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/compat"
+        name = f"workers-ai/{model_name}"
+        headers = {"cf-aig-authorization": f"Bearer {os.environ.get(f'CLOUDFLARE_GATEWAY_TOKEN{ending}', '').strip()}",
+                   # a label in the gateway logs: which computer sent the request (Hugging Face sets SPACE_ID on a Space)
+                   "cf-aig-metadata": json.dumps({"env": "hf-space" if os.environ.get("SPACE_ID") else "home"})}
+    return ChatOpenAI(model=name, base_url=base_url, default_headers=headers,
                       api_key=os.environ.get(f"CLOUDFLARE_API_TOKEN{ending}", "").strip(), temperature=0, seed=42,
-                      max_tokens=2000, timeout=TIMEOUT, max_retries=0,
+                      max_tokens=2000, timeout=TIMEOUT, max_retries=0, http_client=fresh_connections,
                       extra_body={"chat_template_kwargs": {"enable_thinking": False}},
                       callbacks=[TokenListener(f"cloudflare account {CLOUDFLARE_ACCOUNTS.index(ending) + 1}")])
 
@@ -95,6 +110,8 @@ def get_model(provider, model_name):
     call waits at most TIMEOUT seconds for an answer."""
     if provider == "cloudflare":
         endings = [e for e in CLOUDFLARE_ACCOUNTS if os.environ.get(f"CLOUDFLARE_API_TOKEN{e}")]
+        # accounts with a gateway setting first (on the Space, those are the ones that can be reached)
+        endings.sort(key=lambda e: not os.environ.get(f"CLOUDFLARE_GATEWAY{e}"))
         return RetryingModel(AccountsModel([cloudflare_model(model_name, e) for e in endings]))
     raise ValueError(f"unknown provider: {provider}")
 

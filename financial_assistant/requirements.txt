@@ -1,5 +1,4 @@
-# what financial_assistant needs to run (pip install -r requirements.txt); the project's
-# root requirements.txt also has the packages of its other parts (fine-tuning, etc.)
+# what financial_assistant needs to run (pip install -r requirements.txt)
 gradio
 langgraph
 langchain-openai

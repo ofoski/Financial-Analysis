@@ -15,6 +15,7 @@ Cloudflare (needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, plus _2, _3, _
 accounts). When every account's daily amount is used up, users are told to try again tomorrow.
 """
 import argparse
+import os
 import time
 from datetime import date
 
@@ -37,6 +38,7 @@ def choose_model():
     return (MAIN_MODEL[0], args.model)
 
 
+monitoring.restore_from_bucket()   # on the Space: the saved history comes back first
 MODEL = app_model(choose_model())
 MODEL_NAME = choose_model()[1].split("/")[-1]   # e.g. gemma-4-26b-a4b-it, saved by monitoring
 GRAPH = build_graph(MODEL)
@@ -69,6 +71,8 @@ footer { display: none !important; }
 /* column names stay on one line, and other cells break only between words */
 #chat table th { white-space: nowrap !important; }
 #chat table td { word-break: normal !important; overflow-wrap: normal !important; }
+/* Gradio always shows a trash ("Clear") icon on the chat, with no setting for it; "New chat" does that job */
+#chat button[aria-label*="lear" i], #chat button[title*="lear" i] { display: none !important; }
 """
 
 EXAMPLES = [
@@ -268,10 +272,12 @@ def new_chat():
 with gr.Blocks(title="Financial Assistant", fill_height=True) as demo:
     gr.Markdown("## Financial Assistant\n"
                 "Ask about US public companies' financial results. The values come from the companies' "
-                "10-K and 10-Q reports on SEC.")
+                "10-K and 10-Q reports on SEC. Questions and answers are saved anonymously to monitor and "
+                "improve the assistant.")
     chat_id = gr.State(new_chat_id)
     # the chat fills the window's height and scrolls inside, so the page itself never scrolls
-    chat = gr.Chatbot(show_label=False, elem_id="chat", scale=1)
+    # buttons=[]: no share, copy or copy-all icons on the chat ("New chat" clears it)
+    chat = gr.Chatbot(show_label=False, elem_id="chat", scale=1, buttons=[])
     with gr.Row():
         box = gr.Textbox(placeholder="For example: What was Apple's revenue in 2024?", show_label=False,
                          scale=8, autofocus=True)
@@ -288,4 +294,9 @@ with gr.Blocks(title="Financial Assistant", fill_height=True) as demo:
     clear.click(new_chat, None, [chat, box, chat_id])
 
 if __name__ == "__main__":
-    demo.launch(theme=gr.themes.Default(primary_hue="slate", neutral_hue="slate"), css=CSS, inbrowser=True)
+    # on your computer a browser tab opens by itself; on a Hugging Face Space (SPACE_ID is set) the page is
+    # served by Hugging Face, so no tab is opened
+    # ssr_mode=False: no server-side rendering helper, whose shutdown printed harmless
+    # "Exception ignored ... Invalid file descriptor" lines in the Space's logs
+    demo.launch(theme=gr.themes.Default(primary_hue="slate", neutral_hue="slate"), css=CSS,
+                inbrowser=not os.environ.get("SPACE_ID"), ssr_mode=False)

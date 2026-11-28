@@ -5,12 +5,15 @@ the income statement, which is the balance sheet, and which is the cash
 flow statement (via find_statement_files). Everything else in
 xbrl_method builds on top of these two lookups.
 """
+import os
 import time
 import xml.etree.ElementTree as ET
 
 import requests
 
-HEADERS = {"User-Agent": "financial-analysis research@example.com"}
+# SEC asks every program to give a name and email; set SEC_USER_AGENT (e.g. "Your Name you@example.com"),
+# for example as a Hugging Face Space secret, so the email is never written in the code
+HEADERS = {"User-Agent": os.environ.get("SEC_USER_AGENT", "financial-analysis research@example.com")}
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 ARCHIVES_BASE = "https://www.sec.gov/Archives/edgar/data"
 
