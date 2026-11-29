@@ -148,6 +148,7 @@ def respond(message, chat, chat_id):
     steps = []
     chart_asked = False
     started = time.time()
+    monitoring.reset_peak_memory()   # the highest memory saved with this question is its own
     try:
         for update in GRAPH.stream({"message": message, "today": date.today().isoformat(), "seconds": {}},
                                    config, stream_mode="updates"):

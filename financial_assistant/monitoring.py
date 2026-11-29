@@ -166,12 +166,12 @@ def record_question(chat_id, message, started, state, status, answer, model, err
                 "total_seconds": round(time.time() - started, 2),
                 "total_input_tokens": sum(rows["input tokens"].values()),
                 "total_output_tokens": sum(rows["output tokens"].values()),
-                "prompt_version": cache.PROMPT_VERSION}
+                "prompt_version": cache.PROMPT_VERSION, "peak_memory_mb": memory_mb("VmHWM")}
     return save_question(question, rows)
 
 
 QUESTION_COLUMNS = ["asked_at", "chat_id", "message", "question", "answer", "status", "error", "model", "cache_used",
-                    "total_seconds", "total_input_tokens", "total_output_tokens", "prompt_version"]
+                    "total_seconds", "total_input_tokens", "total_output_tokens", "prompt_version", "peak_memory_mb"]
 
 
 def connect():
@@ -186,12 +186,15 @@ def connect():
         CREATE TABLE IF NOT EXISTS questions (
             id INTEGER PRIMARY KEY, asked_at TEXT, chat_id TEXT, message TEXT, question TEXT, answer TEXT,
             status TEXT, error TEXT, model TEXT, cache_used TEXT, total_seconds REAL,
-            total_input_tokens INTEGER, total_output_tokens INTEGER, prompt_version TEXT);
+            total_input_tokens INTEGER, total_output_tokens INTEGER, prompt_version TEXT, peak_memory_mb REAL);
         CREATE TABLE IF NOT EXISTS steps (
             id INTEGER REFERENCES questions(id), measure TEXT,
             rewrite, extract, resolve, format_layer, "values", calculate, answer,
             PRIMARY KEY (id, measure));
     """)
+    # a database made before the memory column existed gets it now (its old rows stay empty there)
+    if "peak_memory_mb" not in [row[1] for row in connection.execute("PRAGMA table_info(questions)")]:
+        connection.execute("ALTER TABLE questions ADD COLUMN peak_memory_mb REAL")
     old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - KEEP_DAYS * 24 * 60 * 60))
     connection.execute("DELETE FROM steps WHERE id IN (SELECT id FROM questions WHERE asked_at < ?)", (old,))
     connection.execute("DELETE FROM questions WHERE asked_at < ?", (old,))
@@ -206,8 +209,8 @@ def save_question(question, rows):
     with connect() as connection:
         cursor = connection.execute(
             "INSERT INTO questions (asked_at, chat_id, message, question, answer, status, error, model, cache_used, "
-            "total_seconds, total_input_tokens, total_output_tokens, prompt_version) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "total_seconds, total_input_tokens, total_output_tokens, prompt_version, peak_memory_mb) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [question.get(column) for column in QUESTION_COLUMNS])
         question_id = cursor.lastrowid
         connection.executemany(
@@ -256,3 +259,25 @@ def copy_to_bucket():
     # a file or database problem, a network problem, or Hugging Face refusing the upload
     except (OSError, sqlite3.Error, httpx.HTTPError, HfHubHTTPError) as error:
         log.warning(f"monitoring | couldn't upload the database to the bucket: {error}")
+
+
+def memory_mb(field="VmRSS"):
+    """The app's memory in MB from Linux (Render): VmRSS is the memory used now, VmHWM the highest
+    since reset_peak_memory. None where Linux's /proc isn't available (e.g. on Windows)."""
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith(field + ":"):
+                return round(int(line.split()[1]) / 1024, 1)
+    except OSError:
+        return None
+    return None
+
+
+def reset_peak_memory():
+    """When a question starts: Linux starts counting the highest memory (VmHWM) again, so the
+    number saved with the question is this question's own. Does nothing where it isn't allowed."""
+    try:
+        Path("/proc/self/clear_refs").write_text("5")
+    except OSError:
+        pass
+
