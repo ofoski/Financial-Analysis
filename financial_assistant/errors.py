@@ -21,7 +21,8 @@ import httpx
 MESSAGES = {
     "rate limit": "The assistant is receiving many requests right now. Please try again in a minute.",
     "unavailable": "The assistant can't reach its language model at the moment. Please try again shortly.",
-    "usage limit": "Today's usage limit has been reached. Please try again tomorrow.",
+    # the app's model (Hugging Face) has a monthly amount; with Cloudflare it would be a daily one
+    "usage limit": "This assistant has reached its usage limit for this month. Please try again next month.",
     "other": "Something went wrong while answering. Please try again.",
 }
 TEMPORARY = ("rate limit", "unavailable")  # the kinds worth trying again

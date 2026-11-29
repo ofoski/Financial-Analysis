@@ -34,6 +34,12 @@ from tag_prompt import STATEMENT_BY_VARIABLE, make_structured_tag_prompt  # noqa
 
 _candidates = {}  # (filing ID, column date, statement) -> {tag name: value}
 
+# written before each company name in the tag step's list. Gemma 4 31B (the app's model): nothing, its
+# original prompt (97.99% on the 1,440 test; with 'simple name = ' it got Acadia's operating income wrong).
+# With Gemma 4 26B (Cloudflare) use "simple name = ": it stopped 26B from answering with a label such as
+# "Total assets" instead of a tag (Total Assets cases 89 -> 94 of 96, 2026-11-23).
+NAME_PREFIX = ""
+
 
 def forget_reports():
     """Drops the parsed reports from memory once a question's values are read. Only the small
@@ -289,9 +295,9 @@ def find_value_in_report(model, company, filing, variable):
         return result
 
     # the candidate list with the industry, plain English names and grouping (structure.py),
-    # and the sign of each line's amount; each plain name is marked 'simple name = '
+    # and the sign of each line's amount
     text = add_signs(structured_list(list(candidates), company["cik"], filing["filing_id"],
-                                     name_prefix="simple name = "), candidates)
+                                     name_prefix=NAME_PREFIX), candidates)
     tags = read_tags(model, make_structured_tag_prompt(text, variable))
     value = add_up(tags, candidates)
     result["tags"] = tags

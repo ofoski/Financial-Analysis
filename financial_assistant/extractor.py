@@ -18,9 +18,15 @@ from pydantic import BaseModel
 from errors import AccountsModel, RetryingModel, ask_for
 from monitoring import TokenListener
 
-# the app's model: Gemma 4 26B on Cloudflare (free, on several accounts, one after another as their
-# daily Neurons run out). (provider, model); another Cloudflare model can be chosen when starting the app.
-MAIN_MODEL = ("cloudflare", "@cf/google/gemma-4-26b-a4b-it")
+# the app's model: Gemma 4 31B through Hugging Face's router, run by DeepInfra (it supports the JSON schema
+# the steps send; Novita did not). (provider, model). Cloudflare ("cloudflare", "@cf/google/gemma-4-26b-a4b-it")
+# is still possible, e.g. where Hugging Face's router can't be used.
+MAIN_MODEL = ("huggingface", "google/gemma-4-31B-it:deepinfra")
+# dollars per million tokens (input, output) of a paid model, to count this month's cost (monitoring.month_cost)
+PRICES = {"google/gemma-4-31B-it:deepinfra": (0.20, 0.40)}
+# the most the app may spend on the model in one month: the Hugging Face PRO account has $2 of credit a month,
+# and above that it would bill the card, so the app stops before. A setting, so it can change without code.
+MONTHLY_BUDGET = float(os.environ.get("HF_MONTHLY_BUDGET", "1.80"))
 # the Cloudflare accounts used, in order: the endings of their settings, e.g. "_2" means
 # CLOUDFLARE_ACCOUNT_ID_2 and CLOUDFLARE_API_TOKEN_2. Account 5 (_5) is kept as a reserve, not used.
 CLOUDFLARE_ACCOUNTS = ["", "_2", "_3", "_4"]
@@ -98,8 +104,21 @@ def cloudflare_model(model_name, ending):
                       callbacks=[TokenListener(f"cloudflare account {CLOUDFLARE_ACCOUNTS.index(ending) + 1}")])
 
 
+def huggingface_model(model_name):
+    """The model through Hugging Face's router; ":deepinfra" at the end of the name picks the provider
+    that runs it. The token is read from the HF_TOKEN setting, never written in the code."""
+    import httpx
+    from langchain_openai import ChatOpenAI
+    # a fresh connection for every call, as for Cloudflare
+    fresh_connections = httpx.Client(timeout=TIMEOUT, limits=httpx.Limits(max_keepalive_connections=0))
+    return ChatOpenAI(model=model_name, base_url="https://router.huggingface.co/v1",
+                      api_key=os.environ.get("HF_TOKEN", "").strip(), temperature=0, seed=42,
+                      max_tokens=2000, timeout=TIMEOUT, max_retries=0, http_client=fresh_connections,
+                      callbacks=[TokenListener("huggingface")])
+
+
 def get_model(provider, model_name):
-    """Returns a LangChain chat model for the provider ("cloudflare"), at temperature 0
+    """Returns a LangChain chat model for the provider ("huggingface" or "cloudflare"), at temperature 0
     with a fixed seed, so repeated runs give the same answers.
 
     Cloudflare uses every account in CLOUDFLARE_ACCOUNTS whose settings exist, one after
@@ -113,12 +132,14 @@ def get_model(provider, model_name):
         # accounts with a gateway setting first (on the Space, those are the ones that can be reached)
         endings.sort(key=lambda e: not os.environ.get(f"CLOUDFLARE_GATEWAY{e}"))
         return RetryingModel(AccountsModel([cloudflare_model(model_name, e) for e in endings]))
+    if provider == "huggingface":
+        return RetryingModel(huggingface_model(model_name))
     raise ValueError(f"unknown provider: {provider}")
 
 
 def app_model(main=MAIN_MODEL):
     """The model the app uses: (provider, model), by default MAIN_MODEL. There's no backup model:
-    when every Cloudflare account's daily amount is used up, the user is told to try again tomorrow."""
+    when its usage limit is reached, the user sees the usage limit message (errors.MESSAGES)."""
     return get_model(*main)
 
 

@@ -10,9 +10,9 @@ period, the tags it came from and a link to the report on SEC. Charts (charts.py
 there are values to compare, a message after the answer asks "Would you like to see this as
 a chart?" with a "Yes, show chart" option.
 
-Run: python app.py, then open the address it prints. By default it uses Gemma 4 26B on
-Cloudflare (needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, plus _2, _3, _4 for more
-accounts). When every account's daily amount is used up, users are told to try again tomorrow.
+Run: python app.py, then open the address it prints. By default it uses Gemma 4 31B through
+Hugging Face (needs HF_TOKEN). When this month's cost reaches HF_MONTHLY_BUDGET (default $1.80),
+or Hugging Face refuses for the account's limit, users are told to try again next month.
 """
 import argparse
 import os
@@ -23,7 +23,7 @@ import gradio as gr
 
 import monitoring
 from errors import MESSAGES, error_kind, log_error
-from extractor import MAIN_MODEL, app_model
+from extractor import MAIN_MODEL, MONTHLY_BUDGET, PRICES, app_model
 from charts import figures
 from graph import CHART_QUESTION, build_graph, new_chat_id
 from wording import company_name, long_date, money
@@ -33,7 +33,7 @@ from wording import company_name, long_date, money
 def choose_model():
     """The model chosen when starting the app; without options, MAIN_MODEL (Cloudflare)."""
     parser = argparse.ArgumentParser(description="The financial assistant chat.")
-    parser.add_argument("--model", default=MAIN_MODEL[1], help="a Cloudflare Workers AI model")
+    parser.add_argument("--model", default=MAIN_MODEL[1], help="a model of MAIN_MODEL's provider")
     args, _ = parser.parse_known_args()
     return (MAIN_MODEL[0], args.model)
 
@@ -133,6 +133,15 @@ def record(chat_id, message, started, status, answer, error=None):
         log_error(error_kind(problem), problem, message, "monitoring", 1)
 
 
+def budget_used_up():
+    """True when this month's cost of a paid model (extractor.PRICES) has reached MONTHLY_BUDGET.
+    A free model (not in PRICES) has no budget."""
+    model = choose_model()[1]
+    if model not in PRICES:
+        return False
+    return monitoring.month_cost(MODEL_NAME, *PRICES[model]) >= MONTHLY_BUDGET
+
+
 def respond(message, chat, chat_id):
     """Runs the message through the graph step by step, showing the running
     step, then the answer and its details."""
@@ -148,6 +157,12 @@ def respond(message, chat, chat_id):
     steps = []
     chart_asked = False
     started = time.time()
+    if budget_used_up():
+        # this month's amount for the paid model is (almost) spent: no model call, so nothing is billed
+        chat[-1] = {"role": "assistant", "content": MESSAGES["usage limit"]}
+        yield chat, "", chat_id
+        record(chat_id, message, started, "usage limit", MESSAGES["usage limit"], "monthly budget reached")
+        return
     monitoring.reset_peak_memory()   # the highest memory saved with this question is its own
     try:
         for update in GRAPH.stream({"message": message, "today": date.today().isoformat(), "seconds": {}},

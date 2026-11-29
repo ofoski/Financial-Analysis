@@ -23,7 +23,7 @@ from errors import log
 
 FILE = Path(__file__).parent / "logs" / "monitoring.sqlite"
 KEEP_DAYS = 90
-# the private Hugging Face Storage Bucket that keeps the database (e.g. "Ofoski/financial-assistant-monitoring"):
+# the private Hugging Face Storage Bucket that keeps the database (e.g. "your-name/your-bucket"):
 # on Render the app's disk is wiped when it sleeps or restarts, so the database is uploaded there after each
 # question and downloaded when the app starts. HF_TOKEN must be a token that can write to the bucket.
 # SQLite itself always works on the local disk. Not set on your computer: nothing is uploaded.
@@ -259,6 +259,17 @@ def copy_to_bucket():
     # a file or database problem, a network problem, or Hugging Face refusing the upload
     except (OSError, sqlite3.Error, httpx.HTTPError, HfHubHTTPError) as error:
         log.warning(f"monitoring | couldn't upload the database to the bucket: {error}")
+
+
+def month_cost(model, price_in, price_out):
+    """This month's model cost in dollars, from the token counts saved with every question of that
+    model (prices in dollars per million tokens). Counted from the 1st of the month, like the credit."""
+    first_day = time.strftime("%Y-%m-01")
+    with connect() as connection:
+        tokens_in, tokens_out = connection.execute(
+            "SELECT COALESCE(SUM(total_input_tokens), 0), COALESCE(SUM(total_output_tokens), 0) "
+            "FROM questions WHERE model = ? AND asked_at >= ?", (model, first_day)).fetchone()
+    return (tokens_in * price_in + tokens_out * price_out) / 1_000_000
 
 
 def memory_mb(field="VmRSS"):
