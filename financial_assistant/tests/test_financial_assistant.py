@@ -1,6 +1,5 @@
 """Unit tests for the financial assistant: no language model, no SEC and no internet.
 Run from financial_assistant/:  pytest tests/"""
-import json
 import logging
 import sys
 from pathlib import Path
@@ -187,15 +186,15 @@ def test_chart_labels():
     assert charts.change_text(-10, 5, "money") is None   # no % change from a loss to a profit
 
 
-def test_find_company(tmp_path, monkeypatch):
+def test_find_company(monkeypatch):
     """10. A ticker or name finds the company; a non-10-K filer gets "not supported".
-    Uses a small made-up company list, not the app's real one."""
-    company_list = tmp_path / "companies.json"
-    company_list.write_text(json.dumps({
-        "kept": {"AAPL": {"cik": "0000320193", "name": "Apple Inc.", "display_name": "Apple Inc."},
-                 "VVV": {"cik": "0001674910", "name": "Valvoline Inc.", "display_name": "Valvoline Inc."}},
-        "excluded": ["TSM"]}), encoding="utf-8")
-    monkeypatch.setattr(resolver, "COMPANY_LIST", company_list)
+    Uses a small made-up company list and filing check, not SEC."""
+    companies = {"AAPL": {"cik": "0000320193", "name": "Apple Inc.", "display_name": "Apple Inc."},
+                 "VVV": {"cik": "0001674910", "name": "Valvoline Inc.", "display_name": "Valvoline Inc."},
+                 "TSM": {"cik": "0001046179", "name": "TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD",
+                         "display_name": "Taiwan Semiconductor Manufacturing Co Ltd"}}
+    monkeypatch.setattr(resolver, "load_companies", lambda: companies)
+    monkeypatch.setattr(resolver, "files_us_reports", lambda cik: cik != "0001046179")   # TSM files 20-F
 
     assert resolver.find_company("AAPL")["name"] == "Apple Inc."
     assert resolver.find_company("Valvoline")["ticker"] == "VVV"

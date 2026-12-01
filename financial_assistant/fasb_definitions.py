@@ -12,6 +12,7 @@ aren't in the taxonomy, so they have no definition.
 """
 import html
 import json
+import os
 import re
 from pathlib import Path
 
@@ -19,7 +20,8 @@ import requests
 
 FILE = Path(__file__).parent / "fasb_definitions.json"
 SOURCE = "https://xbrl.fasb.org/us-gaap/2024/elts/us-gaap-{}-2024.xml"
-HEADERS = {"User-Agent": "financial-analysis research@example.com"}
+# the contact SEC asks every program to send: the SEC_USER_AGENT setting (name and email), never written in the code
+HEADERS = {"User-Agent": os.environ.get("SEC_USER_AGENT", "financial-analysis research@example.com")}
 
 _definitions = None  # {tag: {"label", "definition"}}, read from FILE once
 

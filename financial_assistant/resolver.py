@@ -1,8 +1,9 @@
 """Step 2 of the financial assistant: turns what the extractor found into
 things the pipeline can look up.
 
-find_company: a company name (or ticker) -> ticker and CIK, using the SEC
-    company list in variable_lookup/companies_cache.json.
+find_company: a company name (or ticker) -> ticker and CIK, using SEC's
+    current company list (downloaded, kept for a day; the saved
+    variable_lookup/companies_cache.json only when SEC can't be reached).
 ask_official_name: when find_company finds nothing, asks the model which
     company the user means ('Google' -> Alphabet Inc.), and the model confirms
     SEC's name for the ticker.
@@ -15,6 +16,7 @@ Both return a small dict with a "status", so the next step can tell the user
 clearly when something isn't found.
 """
 import json
+import os
 import threading
 import time
 from datetime import date
@@ -28,8 +30,13 @@ import cache
 from errors import ask_for
 
 REPO_ROOT = Path(__file__).parent.parent
-COMPANY_LIST = REPO_ROOT / "variable_lookup" / "companies_cache.json"
-HEADERS = {"User-Agent": "financial-analysis research@example.com"}
+COMPANY_LIST = REPO_ROOT / "variable_lookup" / "companies_cache.json"   # backup when SEC can't be reached
+SEC_COMPANY_LIST = "https://www.sec.gov/files/company_tickers.json"     # every listed company, kept current by SEC
+LIST_HOURS = 24                     # how long a downloaded company list is used before it's downloaded again
+US_FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A"}   # the reports this assistant reads
+_company_list = {"time": 0.0, "companies": None}
+# the contact SEC asks every program to send: the SEC_USER_AGENT setting (name and email), never written in the code
+HEADERS = {"User-Agent": os.environ.get("SEC_USER_AGENT", "financial-analysis research@example.com")}
 SEC_PAUSE = 0.15  # seconds between SEC requests; SEC allows about 10 requests a second
 _sec_lock = threading.Lock()  # shared by parallel lookups, so together they keep the pause
 _next_request = 0.0           # the earliest time the next SEC request may start
@@ -74,8 +81,31 @@ def clean_name(text):
     return " ".join(words)
 
 
+def soft_name(name):
+    """An ALL CAPS name in normal case for answers ('MICROSOFT CORP' -> 'Microsoft Corp');
+    a name that already has mixed case ('AbbVie Inc.') stays as it is."""
+    if not name.isupper():
+        return name
+    return " ".join(word.capitalize() for word in name.split(" "))
+
+
 def load_companies():
-    """Reads the SEC company list: {ticker: {"cik", "name", "display_name"}}."""
+    """SEC's company list: {ticker: {"cik", "name", "display_name"}}. Downloaded from SEC and
+    kept for LIST_HOURS, so newly listed companies and new tickers are found. If SEC can't be
+    reached, the last downloaded list is used, or else the saved list (COMPANY_LIST)."""
+    if _company_list["companies"] and time.time() - _company_list["time"] < LIST_HOURS * 3600:
+        return _company_list["companies"]
+    response = get_from_sec(SEC_COMPANY_LIST)
+    if response is not None:
+        companies = {}
+        for entry in response.json().values():
+            name = entry.get("title", "")
+            companies[entry["ticker"].upper()] = {"cik": str(entry["cik_str"]).zfill(10), "name": name,
+                                                  "display_name": soft_name(name)}
+        _company_list.update(time=time.time(), companies=companies)
+        return companies
+    if _company_list["companies"]:
+        return _company_list["companies"]
     return json.loads(COMPANY_LIST.read_text(encoding="utf-8"))["kept"]
 
 
@@ -83,12 +113,26 @@ NOT_SUPPORTED = ("this company doesn't file 10-K or 10-Q reports (companies outs
                  "reports instead), and this assistant only reads 10-K and 10-Q reports for now")
 
 
-def not_supported(ticker):
-    """True for a ticker SEC lists but the company list left out because the
-    company files no 10-K or 10-Q (mostly companies outside the US, which
-    file 20-F, 40-F and 6-K reports; also funds and trusts)."""
-    excluded = json.loads(COMPANY_LIST.read_text(encoding="utf-8"))["excluded"]
-    return ticker in excluded
+def files_us_reports(cik):
+    """True when the company files 10-K or 10-Q reports, from its filing list on SEC. Companies
+    outside the US mostly file 20-F, 40-F and 6-K instead, and funds and trusts none of these.
+    Checked only for a company someone asks about, and saved in the cache. If SEC can't be
+    reached, it counts as True, so the next steps still try (and say so if no report is found)."""
+    saved = cache.get(f"us_filer:{cik}")
+    if saved is not None:
+        return saved
+    response = get_from_sec(f"https://data.sec.gov/submissions/CIK{str(cik).zfill(10)}.json")
+    if response is None:
+        return True
+    forms = response.json().get("filings", {}).get("recent", {}).get("form", [])
+    return cache.put(f"us_filer:{cik}", any(form in US_FORMS for form in forms))
+
+
+def company_result(text, ticker, name, cik):
+    """A company that was found: 'found', or 'not_supported' when it files no 10-K or 10-Q."""
+    if not files_us_reports(cik):
+        return {"status": "not_supported", "text": text, "ticker": ticker, "message": NOT_SUPPORTED}
+    return {"status": "found", "name": name, "ticker": ticker, "cik": cik}
 
 
 def find_company(text):
@@ -107,9 +151,7 @@ def find_company(text):
     ticker = text.strip().upper()
     if ticker in companies:
         entry = companies[ticker]
-        return {"status": "found", "name": entry["name"], "ticker": ticker, "cik": entry["cik"]}
-    if not_supported(ticker):
-        return {"status": "not_supported", "text": text, "ticker": ticker, "message": NOT_SUPPORTED}
+        return company_result(text, ticker, entry["name"], entry["cik"])
 
     # 2. which company names contain the text, as whole words?
     # the spaces around both stop 'aware' from matching inside 'delaware'
@@ -127,7 +169,7 @@ def find_company(text):
 
     if len(matches) == 1:
         match = matches[0]
-        return {"status": "found", "name": match["name"], "ticker": match["ticker"], "cik": match["cik"]}
+        return company_result(text, match["ticker"], match["name"], match["cik"])
     if len(matches) > 1:
         listed = ", ".join(f"{m['name']} ({m['ticker']})" for m in matches[:5])
         return {"status": "choose", "text": text, "matches": matches,
@@ -193,9 +235,6 @@ def ask_official_name(model, question, text):
     answer = reply_json(model, NAME_PROMPT.format(question=question, name=text), OfficialName)
     ticker = str(answer.get("ticker", "")).strip().upper()
     companies = load_companies()
-    if not_supported(ticker):
-        # e.g. 'Taiwan Semiconductor' -> TSM, which files 20-F reports
-        return {"status": "not_supported", "text": text, "ticker": ticker, "message": NOT_SUPPORTED}
     if ticker not in companies:
         return None
     entry = companies[ticker]
@@ -203,7 +242,8 @@ def ask_official_name(model, question, text):
                                                       sec_name=entry["name"]), Same)
     if str(confirm.get("same", "")).strip().lower() != "yes":
         return None
-    return {"status": "found", "name": entry["name"], "ticker": ticker, "cik": entry["cik"]}
+    # e.g. 'Taiwan Semiconductor' -> TSM, which files 20-F reports: not supported
+    return company_result(text, ticker, entry["name"], entry["cik"])
 
 
 def choose_company(model, question, text, matches):
@@ -215,7 +255,7 @@ def choose_company(model, question, text, matches):
     ticker = str(answer.get("ticker", "")).strip().upper()
     for m in matches:
         if m["ticker"] == ticker:
-            return {"status": "found", "name": m["name"], "ticker": ticker, "cik": m["cik"]}
+            return company_result(text, ticker, m["name"], m["cik"])
     return None
 
 

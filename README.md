@@ -1,152 +1,98 @@
-# LLM Financial Extraction
+# LLM Financial Analysis
 
-![LLM: Qwen2.5-3B](https://img.shields.io/badge/LLM-Qwen2.5--3B-blueviolet)
+![LLM: Gemma 4 31B](https://img.shields.io/badge/LLM-Gemma%204%2031B-blueviolet)
+![LangGraph](https://img.shields.io/badge/LangGraph-pipeline-blueviolet)
 ![Fine-tuning: QLoRA](https://img.shields.io/badge/fine--tuning-QLoRA-blueviolet)
-![Quantization: 4-bit](https://img.shields.io/badge/quantization-4--bit-blueviolet)
 ![MCP](https://img.shields.io/badge/MCP-000000?logo=modelcontextprotocol&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)
 ![CI: lint](https://img.shields.io/github/actions/workflow/status/ofoski/Financial-Analysis/lint.yml?label=CI%3A%20lint)
 ![CI: test](https://img.shields.io/github/actions/workflow/status/ofoski/Financial-Analysis/test.yml?label=CI%3A%20test)
 
-Extracts financial variables (revenue, net income, total assets and 12 more) from real SEC 10-K and 10-Q filings, using a fine-tuned Qwen2.5-3B model. Companies that file Form 20-F/6-K instead, mostly foreign private issuers, are excluded, since this pipeline only reads 10-K/10-Q filings.
+Ask questions about US public companies in plain English, such as *"What was Microsoft's free cash flow from 2022 to 2024?"*, and get answers built from the companies' real SEC 10-K and 10-Q filings, with every value traced back to its report.
 
-## 🌐 Live demo
+## 🧩 The project in three parts
 
-Try `variable_lookup/` online: [huggingface.co/spaces/Ofoski/filing-variable-lookup](https://huggingface.co/spaces/Ofoski/filing-variable-lookup). It runs on a shared GPU with a small daily limit per visitor, and may be taken offline at any time.
-
-![Filing Variable Lookup](docs/variable_lookup.png)
-
-## ⚙️ How it works
-
-1. **Pick** a company, period and variables from the dropdowns.
-2. **Find** the real filing on SEC EDGAR and its statement pages.
-3. **Collect** the candidate line items from the filing.
-4. **Match:** the fine-tuned Qwen2.5-3B picks the line item(s) for each variable.
-5. **Show** the value for each variable.
-
-### `variable_lookup/`
-
-You pick a company, period, and variable(s) from dropdowns. The app looks up a real filing period from that company's own filing history, pulls the line items from the right statement of that filing, and a fine-tuned Qwen2.5-3B model (QLoRA, `qlora_adapter/`) picks which one (or combination, if a value has to be derived from multiple lines) represents each variable.
-
-The company dropdown is a filtered, cached list of real domestic 10-K/10-Q filers.
-
-### `services/mcp_server/`
-
-An MCP server that gives an AI agent such as Claude three tools for real SEC and market data. The tools return raw numbers, and the agent does the reasoning and any calculation itself, so no separately hosted model is involved.
-
-| Tool | What it returns |
+| Part | What it is |
 |---|---|
-| `list_periods` | The fiscal years and quarters a company has actually filed with the SEC, each with its real period-end date. Fiscal quarters don't line up with calendar ones, so this comes first. |
-| `get_report` | The real line items of an income statement, balance sheet, or cash flow statement, for one or more of those periods. |
-| `get_stock_price` | The live price, or the closing price on a given date, adjusted for splits and dividends, for any listed ticker. |
+| **Financial Assistant** (`financial_assistant/`, version 2) | A chat app. An LLM pipeline reads the question, finds the company and its filing, picks the right line items, calculates metrics and writes the answer. Runs Gemma 4 31B through Hugging Face, with monitoring and a monthly cost stop. [Live demo](https://huggingface.co/spaces/Ofoski/financial-assistant). |
+| **Variable Lookup** (`variable_lookup/`, version 1) | The first version: pick a company, period and variables from dropdowns; a fine-tuned Qwen2.5-3B (QLoRA, 4-bit) picks the line items. [Live demo](https://huggingface.co/spaces/Ofoski/filing-variable-lookup). |
+| **MCP server** (`services/mcp_server/`) | Three tools (`list_periods`, `get_report`, `get_stock_price`) that let an AI agent such as Claude read SEC filings and stock prices and do the analysis itself. |
 
-The agent chains the tools to answer a question, for example:
-- "What was Apple's revenue last quarter?" finds the latest period, then reads the income statement.
-- "Compare Microsoft's and Google's operating cash flow" reads both cash flow statements and compares them.
-- "What was Tesla's gross margin?" reads revenue and cost of revenue, then calculates the margin.
-- "Compare the market cap of Apple and Amazon" combines each stock price with figures from the filings.
+## ⚙️ How the Financial Assistant works
 
-## 💻 Running locally
+A LangGraph pipeline of seven steps, with conversation memory:
 
-**What you need:** Python 3.10 or newer, and an NVIDIA GPU with CUDA for the variable lookup app. Its model loads with 4-bit quantization, which needs CUDA to run at a reasonable speed.
+```
+rewrite ─┬─ just a reply ("thanks", "yes, show the chart") ─► end
+         └─► extract ─┬─ information missing (e.g. no year) ─► answer asks for it
+                      └─► resolve → format layer → values → calculate → answer
+```
 
-1. Clone the whole repo.
-2. Open `xbrl_pipeline/edgar_helpers.py` and replace the placeholder `HEADERS` User-Agent with your own name and email. SEC asks every program that downloads from EDGAR to identify itself this way.
-3. Install the app's requirements once, from the repo root:
-   ```bash
-   python -m venv venv
-   venv\Scripts\activate      # on Windows; source venv/bin/activate on macOS/Linux
-   pip install -r variable_lookup/requirements.txt gradio
-   ```
-4. Run the app.
+1. **Rewrite:** reads the conversation and turns a follow-up ("and in 2023?") into a complete question; a message that needs no lookup ends here.
+2. **Extract:** finds the companies, periods, variables and metrics asked for; if something is missing, the answer asks for it.
+3. **Resolve:** finds each company on SEC and the filing for each period.
+4. **Format layer:** skips variables a company's type doesn't report (for example, gross profit for a bank).
+5. **Values:** reads the statement from the filing and has the model pick the line item(s) for each variable.
+6. **Calculate:** computes metrics such as margins, ratios and growth.
+7. **Answer:** writes the answer, with a details table of values and sources, and a chart when it helps.
 
-**Variable lookup (direct selection)**:
+## 📊 Results
+
+Both versions were tested on the same held-out set of 1,440 examples from 48 companies (2 per sector, 24 sectors):
+
+| Version | Model | Exact match |
+|---|---|---|
+| Financial Assistant (v2) | Gemma 4 31B with company structure, FASB definitions and a format layer | **97.99%** |
+| Variable Lookup (v1) | Fine-tuned Qwen2.5-3B (QLoRA) | 92.4% |
+
+Counting the same value reached through other line items as correct, version 2 reaches about 98.8%.
+
+## 📈 Monitoring and cost
+
+Every question is saved anonymously (tokens, time, cost and memory, per question and per step) to a private store. Visitors see their own usage in a **Usage** tab. A private admin page shows the remaining Hugging Face credit, tokens, average time and unanswered questions. The app stops answering before the monthly credit runs out, so it can never be billed beyond it.
+
+## 💻 Running it yourself
+
+Python 3.10 or newer. Settings are read from environment variables, never written in the code.
+
+**Financial Assistant**
 ```bash
+pip install -r financial_assistant/requirements.txt
+python financial_assistant/app.py        # the chat app
+python financial_assistant/admin.py      # the private admin page (optional)
+```
+| Setting | What it is |
+|---|---|
+| `HF_TOKEN` | Hugging Face token with "Make calls to Inference Providers" (and "Read billing usage" for the credit check) |
+| `SEC_USER_AGENT` | your name and email; SEC asks every program to identify itself |
+| `MONITORING_BUCKET` | optional: a private Hugging Face bucket to keep the monitoring history |
+
+**Variable Lookup** needs an NVIDIA GPU with CUDA:
+```bash
+pip install -r variable_lookup/requirements.txt gradio
 cd variable_lookup
 python app.py
 ```
-Runs on port 7863. `build_company_list.py` can be rerun to refresh the cached, filtered `companies_cache.json`.
 
-**MCP server** (separate from the app, it has its own requirements):
+**MCP server**, with Python or Docker:
 ```bash
-# with Python
-cd services/mcp_server
-python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
-python server.py
-
-# with Docker (run from the repo root)
-docker build -f services/mcp_server/Dockerfile -t mcp-server .
-docker run -p 8000:8000 mcp-server
+pip install -r services/mcp_server/requirements.txt
+python services/mcp_server/server.py
 ```
-Runs on port 8000. With the server running, open a Claude Code session in this folder (`.mcp.json` already points to it) and run `/mcp` to check it's connected. The server window shows `200 OK` when Claude connects. Then ask a question like "what was AAPL's revenue last quarter?"
-
-Claude decides on its own when to call the server, based on what you ask it. You never call it directly yourself.
-
-## 📊 The 15 tracked variables
-
-Collected from real 10-K (annual) and 10-Q (quarterly, Q1, Q2, Q3) SEC filings. The fine-tuned adapter was trained on 6,915 real, analyst-verified examples, validated during training on a further 759, and scores **92.4% exact-match accuracy** overall on a fully held-out test set of 1,440 examples across 48 companies (2 per sector, 24 sectors) never seen during training or validation:
-
-| Variable | Accuracy |
-|---|---|
-| Total Current Assets | 100.0% |
-| Total Current Liabilities | 100.0% |
-| Cash and Cash Equivalents | 99.0% |
-| Operating Cash Flow | 99.0% |
-| Total Assets | 99.0% |
-| Total Stockholders Equity | 99.0% |
-| EPS Diluted | 94.8% |
-| Revenue | 94.8% |
-| Net Income | 92.7% |
-| Cost of Revenue | 90.6% |
-| Operating Income | 89.6% |
-| Capital Expenditures | 87.5% |
-| Gross Profit | 87.5% |
-| Total Debt | 82.3% |
-| Total Liabilities | 70.8% |
+Then open Claude Code in this folder (`.mcp.json` points to the server) and ask a question.
 
 ## ⚠️ Limitations
 
-- Total Liabilities (70.8%) and Total Debt (82.3%) are the weakest variables. A wrong match looks the same as a right one, and a variable shows N/A when the model finds no matching line in the filing.
-- Only 10-K and 10-Q filings from 2020 onward are supported. SEC has no standalone Q4 filing, since the 10-K covers that period.
-- For Q2 and Q3, Operating Cash Flow and Capital Expenditures are cumulative (6 or 9 months), not just the quarter.
-- Statement pages are found by keywords in their titles, so a filing with an unusual title may not be found.
-- The live demo gives each visitor a small daily GPU allowance.
-
-Improving these is the next step.
+- **US filers only:** only 10-K and 10-Q reports are read, so companies that file 20-F or 40-F (mostly outside the US) aren't supported.
+- **Recent reports only:** the numbers are read from labels inside each report (Inline XBRL), which the SEC required from 2019 to 2021 depending on company size, so older reports can't be read.
+- **The company's own mistakes:** a report tagged with the wrong fiscal year, for example, can make that period unavailable.
 
 ## 📁 Project structure
 
 ```
-Financial-Analysis/
-├── variable_lookup/                 # Direct-selection app (dropdowns)
-│   ├── app.py                       # Gradio UI (company/period/variable dropdowns)
-│   ├── pipeline.py                  # Fetches real filing data, runs the fine-tuned adapter, resolves the real value
-│   ├── build_company_list.py        # One-time build: filters SEC's full company list to real 10-K/10-Q filers
-│   ├── companies_cache.json         # That build script's cached output
-│   └── requirements.txt             # Requirements for variable_lookup
-│
-├── qlora_adapter/                   # The fine-tuned model variable_lookup uses
-│   ├── adapter/                     # The trained LoRA adapter weights (Qwen2.5-3B base)
-│   └── prompt_format.py             # The exact prompt format the adapter was trained on
-│
-├── services/
-│   └── mcp_server/                  # MCP server service
-│       ├── server.py                # MCP tools (list_periods, get_report, get_stock_price)
-│       ├── financial_data.py        # Business logic behind list_periods/get_report
-│       ├── stock_price.py           # Real stock price lookups (via yfinance)
-│       ├── Dockerfile
-│       └── requirements.txt
-│
-├── xbrl_pipeline/                   # Shared by every piece above
-│   ├── edgar_helpers.py             # SEC EDGAR ticker/CIK lookup
-│   ├── xbrl_method.py               # Finds/parses real SEC filings and their XBRL data
-│   ├── collect_annual_xbrl.py       # Collects candidate line items from a 10-K
-│   ├── collect_quarterly_xbrl.py    # Collects candidate line items from a 10-Q
-│   └── collect_statement_xbrl.py    # Shared engine behind the two collectors above
-│
-├── .dockerignore                    # services/mcp_server/Dockerfile builds from the repo root, this keeps that build small
-├── .mcp.json                        # Connects Claude Code to the MCP server locally
-└── README.md
+financial_assistant/     Version 2: the chat app, its pipeline, monitoring and admin page
+variable_lookup/         Version 1: the dropdown app with the fine-tuned model
+qlora_adapter/           The fine-tuned Qwen2.5-3B adapter used by version 1
+services/mcp_server/     The MCP server for AI agents
+xbrl_pipeline/           Shared code that finds SEC filings and reads their XBRL data
 ```

@@ -25,13 +25,15 @@ every tag and attribute name, so "ix:nonFraction" becomes
 "ix:nonfraction" and "contextRef" becomes "contextref", which every
 tag/attribute lookup in this file accounts for.
 """
+import os
 import time
 
 import requests
 from bs4 import BeautifulSoup
 from bs4.filter import ElementFilter
 
-HEADERS = {"User-Agent": "Research research@example.com"}
+# the contact SEC asks every program to send: the SEC_USER_AGENT setting (name and email), never written in the code
+HEADERS = {"User-Agent": os.environ.get("SEC_USER_AGENT", "financial-analysis research@example.com")}
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{}.json"
 
 # Real filings never change once filed under a given accession number, and
