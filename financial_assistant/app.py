@@ -92,7 +92,7 @@ def report_link(company, filing):
 
 def amount(value):
     """A value for the details table: money, or a plain number for EPS and shares."""
-    if value["value"] is None:
+    if value.get("value") is None:   # a value that wasn't found may have no "value" at all
         return "—"
     if value["variable"] == "Shares Outstanding":
         return f"{value['value']:,.0f} shares"
