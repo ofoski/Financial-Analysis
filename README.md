@@ -14,7 +14,7 @@ Ask questions about US public companies in plain English, such as *"What was Mic
 
 | Part | What it is |
 |---|---|
-| **Financial Assistant** (`financial_assistant/`, version 2) | A chat app. An LLM pipeline reads the question, finds the company and its filing, picks the right line items, calculates metrics and writes the answer. Runs Gemma 4 31B through Hugging Face, with monitoring and a monthly cost stop. [Live demo](https://huggingface.co/spaces/Ofoski/financial-assistant). |
+| **Financial Assistant** (`financial_assistant/`, version 2) | A chat app. An LLM pipeline reads the question, finds the company and its filing, picks the right line items, calculates metrics and writes the answer. Runs Gemma 4 31B through Hugging Face, with monitoring and a monthly cost stop. [Live demo](https://ofoski-financial-assistant.hf.space). |
 | **Variable Lookup** (`variable_lookup/`, version 1) | The first version: pick a company, period and variables from dropdowns; a fine-tuned Qwen2.5-3B (QLoRA, 4-bit) picks the line items. [Live demo](https://huggingface.co/spaces/Ofoski/filing-variable-lookup). |
 | **MCP server** (`services/mcp_server/`) | Three tools (`list_periods`, `get_report`, `get_stock_price`) that let an AI agent such as Claude read SEC filings and stock prices and do the analysis itself. |
 
