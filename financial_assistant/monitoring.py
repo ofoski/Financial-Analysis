@@ -52,7 +52,9 @@ class TokenListener(BaseCallbackHandler):
         usage = (response.llm_output or {}).get("token_usage") or {}
         add_call(chat_id, {"step": step, "model": self.model, "seconds": round(time.time() - start, 2),
                            "input_tokens": usage.get("prompt_tokens") or 0,
-                           "output_tokens": usage.get("completion_tokens") or 0, "neurons": usage.get("neurons")})
+                           "output_tokens": usage.get("completion_tokens") or 0, "neurons": usage.get("neurons"),
+                           # the call's price in dollars as Hugging Face reports it (None for other providers)
+                           "cost": usage.get("cost")})
 
     def on_llm_error(self, error, *, run_id, **kwargs):
         start, step, chat_id = self.started.pop(run_id, (time.time(), None, None))
@@ -166,12 +168,14 @@ def record_question(chat_id, message, started, state, status, answer, model, err
                 "total_seconds": round(time.time() - started, 2),
                 "total_input_tokens": sum(rows["input tokens"].values()),
                 "total_output_tokens": sum(rows["output tokens"].values()),
-                "prompt_version": cache.PROMPT_VERSION, "peak_memory_mb": memory_mb("VmHWM")}
+                "prompt_version": cache.PROMPT_VERSION, "peak_memory_mb": memory_mb("VmHWM"),
+                "total_cost": round(sum(c.get("cost") or 0 for c in calls), 8)}
     return save_question(question, rows)
 
 
 QUESTION_COLUMNS = ["asked_at", "chat_id", "message", "question", "answer", "status", "error", "model", "cache_used",
-                    "total_seconds", "total_input_tokens", "total_output_tokens", "prompt_version", "peak_memory_mb"]
+                    "total_seconds", "total_input_tokens", "total_output_tokens", "prompt_version", "peak_memory_mb",
+                    "total_cost"]
 
 
 def connect():
@@ -186,15 +190,19 @@ def connect():
         CREATE TABLE IF NOT EXISTS questions (
             id INTEGER PRIMARY KEY, asked_at TEXT, chat_id TEXT, message TEXT, question TEXT, answer TEXT,
             status TEXT, error TEXT, model TEXT, cache_used TEXT, total_seconds REAL,
-            total_input_tokens INTEGER, total_output_tokens INTEGER, prompt_version TEXT, peak_memory_mb REAL);
+            total_input_tokens INTEGER, total_output_tokens INTEGER, prompt_version TEXT, peak_memory_mb REAL,
+            total_cost REAL);
         CREATE TABLE IF NOT EXISTS steps (
             id INTEGER REFERENCES questions(id), measure TEXT,
             rewrite, extract, resolve, format_layer, "values", calculate, answer,
             PRIMARY KEY (id, measure));
     """)
-    # a database made before the memory column existed gets it now (its old rows stay empty there)
-    if "peak_memory_mb" not in [row[1] for row in connection.execute("PRAGMA table_info(questions)")]:
+    # a database made before the memory or cost column existed gets it now (its old rows stay empty there)
+    existing = [row[1] for row in connection.execute("PRAGMA table_info(questions)")]
+    if "peak_memory_mb" not in existing:
         connection.execute("ALTER TABLE questions ADD COLUMN peak_memory_mb REAL")
+    if "total_cost" not in existing:
+        connection.execute("ALTER TABLE questions ADD COLUMN total_cost REAL")
     old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - KEEP_DAYS * 24 * 60 * 60))
     connection.execute("DELETE FROM steps WHERE id IN (SELECT id FROM questions WHERE asked_at < ?)", (old,))
     connection.execute("DELETE FROM questions WHERE asked_at < ?", (old,))
@@ -209,8 +217,8 @@ def save_question(question, rows):
     with connect() as connection:
         cursor = connection.execute(
             "INSERT INTO questions (asked_at, chat_id, message, question, answer, status, error, model, cache_used, "
-            "total_seconds, total_input_tokens, total_output_tokens, prompt_version, peak_memory_mb) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "total_seconds, total_input_tokens, total_output_tokens, prompt_version, peak_memory_mb, total_cost) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [question.get(column) for column in QUESTION_COLUMNS])
         question_id = cursor.lastrowid
         connection.executemany(
@@ -261,26 +269,23 @@ def copy_to_bucket():
         log.warning(f"monitoring | couldn't upload the database to the bucket: {error}")
 
 
-def month_cost(model, price_in, price_out):
-    """This month's model cost in dollars, from the token counts saved with every question of that
-    model (prices in dollars per million tokens). Counted from the 1st of the month, like the credit."""
-    first_day = time.strftime("%Y-%m-01")
+def month_cost():
+    """This month's model cost in dollars: the costs Hugging Face reported for every question since
+    the 1st of the month (saved in total_cost)."""
     with connect() as connection:
-        tokens_in, tokens_out = connection.execute(
-            "SELECT COALESCE(SUM(total_input_tokens), 0), COALESCE(SUM(total_output_tokens), 0) "
-            "FROM questions WHERE model = ? AND asked_at >= ?", (model, first_day)).fetchone()
-    return (tokens_in * price_in + tokens_out * price_out) / 1_000_000
+        return connection.execute("SELECT COALESCE(SUM(total_cost), 0) FROM questions WHERE asked_at >= ?",
+                                  (time.strftime("%Y-%m-01"),)).fetchone()[0]
 
 
 def usage_of(chat_ids):
     """One visitor's questions, oldest first, from the chats of their visit:
-    [(question, input tokens, output tokens, seconds)]. Other visitors' questions are never included."""
+    [(question, input tokens, output tokens, seconds, cost)]. Other visitors' questions are never included."""
     if not chat_ids:
         return []
     marks = ", ".join("?" for _ in chat_ids)
     with connect() as connection:
         return connection.execute(
-            "SELECT message, total_input_tokens, total_output_tokens, total_seconds FROM questions "  # noqa: S608
+            "SELECT message, total_input_tokens, total_output_tokens, total_seconds, total_cost FROM questions "  # noqa: S608
             f"WHERE chat_id IN ({marks}) ORDER BY id", list(chat_ids)).fetchall()
 
 

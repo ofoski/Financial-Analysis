@@ -24,7 +24,7 @@ import gradio as gr
 
 import monitoring
 from errors import MESSAGES, error_kind, log_error
-from extractor import MAIN_MODEL, MIN_CREDIT, MONTHLY_BUDGET, PRICES, app_model
+from extractor import MAIN_MODEL, MIN_CREDIT, MONTHLY_BUDGET, app_model
 from charts import figures
 from graph import CHART_QUESTION, build_graph, new_chat_id
 from wording import company_name, long_date, money
@@ -136,15 +136,14 @@ def record(chat_id, message, started, status, answer, error=None):
 
 def budget_used_up():
     """True when the Hugging Face credit left is below MIN_CREDIT, read from Hugging Face. If it
-    can't be read, this month's estimated cost (from the saved tokens) against MONTHLY_BUDGET is
-    used instead. A free model (not in extractor.PRICES) has no budget."""
-    model = choose_model()[1]
-    if model not in PRICES:
+    can't be read, this month's cost (the costs Hugging Face reported, saved by monitoring) against
+    MONTHLY_BUDGET is used instead. Only the paid Hugging Face model has a budget."""
+    if MAIN_MODEL[0] != "huggingface":
         return False
     credit = monitoring.remaining_credit()
     if credit is not None:
         return credit < MIN_CREDIT
-    return monitoring.month_cost(MODEL_NAME, *PRICES[model]) >= MONTHLY_BUDGET
+    return monitoring.month_cost() >= MONTHLY_BUDGET
 
 
 def respond(message, chat, chat_id):
@@ -290,18 +289,23 @@ def new_chat():
     return [], "", new_chat_id()
 
 
-USAGE_COLUMNS = ["Question", "Input tokens", "Output tokens", "Seconds"]
+USAGE_COLUMNS = ["Question", "Tokens", "Seconds", "Cost"]
 
 
 def update_usage(chat_id, visit_chats):
     """The Usage tab after an answer: this chat is added to the visit's chats, and the table shows the
-    questions of those chats only, with a total row. A visit lasts until the page is reloaded."""
+    questions of those chats only, with a total row. A visit lasts until the page is reloaded.
+    The cost is what Hugging Face reported for the question's model calls (saved by monitoring);
+    a model that reports no cost shows $0."""
     if chat_id not in visit_chats:
         visit_chats = visit_chats + [chat_id]
-    rows = [[question, tokens_in or 0, tokens_out or 0, seconds or 0]
-            for question, tokens_in, tokens_out, seconds in monitoring.usage_of(visit_chats)]
+    # input and output tokens together: visitors want how much a question used, not the split
+    rows = [[question, (tokens_in or 0) + (tokens_out or 0), seconds or 0, cost or 0]
+            for question, tokens_in, tokens_out, seconds, cost in monitoring.usage_of(visit_chats)]
     if rows:
-        rows.append(["Total", sum(r[1] for r in rows), sum(r[2] for r in rows), round(sum(r[3] for r in rows), 1)])
+        rows.append(["Total", sum(r[1] for r in rows), round(sum(r[2] for r in rows), 1), sum(r[3] for r in rows)])
+    for row in rows:
+        row[3] = f"${row[3]:.4f}"
     return rows, visit_chats
 
 
@@ -323,7 +327,8 @@ with gr.Blocks(title="Financial Assistant", fill_height=True) as demo:
             clear = gr.Button("New chat", scale=1)
         gr.Examples(EXAMPLES, inputs=box, label="Examples")
     with gr.Tab("Usage"):
-        gr.Markdown("Your questions during this visit, with the tokens the model used and the time each took.")
+        gr.Markdown("Your questions during this visit, with the tokens the model used, the time each took "
+                    "and what it cost.")
         usage = gr.Dataframe(headers=USAGE_COLUMNS, interactive=False, show_label=False)
 
     # show_progress="hidden": the chat shows its own step messages, so Gradio's loading dots are not needed;

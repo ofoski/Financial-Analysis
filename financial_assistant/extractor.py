@@ -22,8 +22,6 @@ from monitoring import TokenListener
 # the steps send; Novita did not). (provider, model). Cloudflare ("cloudflare", "@cf/google/gemma-4-26b-a4b-it")
 # is still possible, e.g. where Hugging Face's router can't be used.
 MAIN_MODEL = ("huggingface", "google/gemma-4-31B-it:deepinfra")
-# dollars per million tokens (input, output) of a paid model, to count this month's cost (monitoring.month_cost)
-PRICES = {"google/gemma-4-31B-it:deepinfra": (0.20, 0.40)}
 # the most the app may spend on the model in one month: the Hugging Face PRO account has $2 of credit a month,
 # and above that it would bill the card, so the app stops before. A setting, so it can change without code.
 MONTHLY_BUDGET = float(os.environ.get("HF_MONTHLY_BUDGET", "1.80"))
