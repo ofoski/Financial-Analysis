@@ -272,6 +272,33 @@ def month_cost(model, price_in, price_out):
     return (tokens_in * price_in + tokens_out * price_out) / 1_000_000
 
 
+def usage_of(chat_ids):
+    """One visitor's questions, oldest first, from the chats of their visit:
+    [(question, input tokens, output tokens, seconds)]. Other visitors' questions are never included."""
+    if not chat_ids:
+        return []
+    marks = ", ".join("?" for _ in chat_ids)
+    with connect() as connection:
+        return connection.execute(
+            "SELECT message, total_input_tokens, total_output_tokens, total_seconds FROM questions "  # noqa: S608
+            f"WHERE chat_id IN ({marks}) ORDER BY id", list(chat_ids)).fetchall()
+
+
+def remaining_credit():
+    """The Hugging Face credit left in dollars, as the Billing page shows it, or None when it can't be
+    read. Reads Hugging Face's billing address (not officially documented) with HF_TOKEN, which needs
+    the "Read billing usage" permission."""
+    import requests
+    try:
+        response = requests.get("https://huggingface.co/api/settings/billing/credits", timeout=10,
+                                headers={"Authorization": f"Bearer {os.environ.get('HF_TOKEN', '').strip()}"})
+        response.raise_for_status()
+        return float(response.json()["balanceUsd"])
+    except (requests.RequestException, KeyError, TypeError, ValueError) as error:
+        log.warning(f"monitoring | couldn't read the Hugging Face credit: {error}")
+        return None
+
+
 def memory_mb(field="VmRSS"):
     """The app's memory in MB from Linux (Render): VmRSS is the memory used now, VmHWM the highest
     since reset_peak_memory. None where Linux's /proc isn't available (e.g. on Windows)."""

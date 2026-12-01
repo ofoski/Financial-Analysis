@@ -27,6 +27,9 @@ PRICES = {"google/gemma-4-31B-it:deepinfra": (0.20, 0.40)}
 # the most the app may spend on the model in one month: the Hugging Face PRO account has $2 of credit a month,
 # and above that it would bill the card, so the app stops before. A setting, so it can change without code.
 MONTHLY_BUDGET = float(os.environ.get("HF_MONTHLY_BUDGET", "1.80"))
+# the app stops when the Hugging Face credit left (monitoring.remaining_credit) is below this many dollars;
+# MONTHLY_BUDGET is only used when that number can't be read
+MIN_CREDIT = float(os.environ.get("HF_MIN_CREDIT", "0.10"))
 # the Cloudflare accounts used, in order: the endings of their settings, e.g. "_2" means
 # CLOUDFLARE_ACCOUNT_ID_2 and CLOUDFLARE_API_TOKEN_2. Account 5 (_5) is kept as a reserve, not used.
 CLOUDFLARE_ACCOUNTS = ["", "_2", "_3", "_4"]

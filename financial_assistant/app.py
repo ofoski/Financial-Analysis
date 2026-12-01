@@ -11,7 +11,8 @@ there are values to compare, a message after the answer asks "Would you like to 
 a chart?" with a "Yes, show chart" option.
 
 Run: python app.py, then open the address it prints. By default it uses Gemma 4 31B through
-Hugging Face (needs HF_TOKEN). When this month's cost reaches HF_MONTHLY_BUDGET (default $1.80),
+Hugging Face (needs HF_TOKEN). When the credit left is below HF_MIN_CREDIT (default $0.10; if it
+can't be read, this month's estimated cost reaches HF_MONTHLY_BUDGET, default $1.80),
 or Hugging Face refuses for the account's limit, users are told to try again next month.
 """
 import argparse
@@ -23,7 +24,7 @@ import gradio as gr
 
 import monitoring
 from errors import MESSAGES, error_kind, log_error
-from extractor import MAIN_MODEL, MONTHLY_BUDGET, PRICES, app_model
+from extractor import MAIN_MODEL, MIN_CREDIT, MONTHLY_BUDGET, PRICES, app_model
 from charts import figures
 from graph import CHART_QUESTION, build_graph, new_chat_id
 from wording import company_name, long_date, money
@@ -134,11 +135,15 @@ def record(chat_id, message, started, status, answer, error=None):
 
 
 def budget_used_up():
-    """True when this month's cost of a paid model (extractor.PRICES) has reached MONTHLY_BUDGET.
-    A free model (not in PRICES) has no budget."""
+    """True when the Hugging Face credit left is below MIN_CREDIT, read from Hugging Face. If it
+    can't be read, this month's estimated cost (from the saved tokens) against MONTHLY_BUDGET is
+    used instead. A free model (not in extractor.PRICES) has no budget."""
     model = choose_model()[1]
     if model not in PRICES:
         return False
+    credit = monitoring.remaining_credit()
+    if credit is not None:
+        return credit < MIN_CREDIT
     return monitoring.month_cost(MODEL_NAME, *PRICES[model]) >= MONTHLY_BUDGET
 
 
@@ -285,27 +290,48 @@ def new_chat():
     return [], "", new_chat_id()
 
 
+USAGE_COLUMNS = ["Question", "Input tokens", "Output tokens", "Seconds"]
+
+
+def update_usage(chat_id, visit_chats):
+    """The Usage tab after an answer: this chat is added to the visit's chats, and the table shows the
+    questions of those chats only, with a total row. A visit lasts until the page is reloaded."""
+    if chat_id not in visit_chats:
+        visit_chats = visit_chats + [chat_id]
+    rows = [[question, tokens_in or 0, tokens_out or 0, seconds or 0]
+            for question, tokens_in, tokens_out, seconds in monitoring.usage_of(visit_chats)]
+    if rows:
+        rows.append(["Total", sum(r[1] for r in rows), sum(r[2] for r in rows), round(sum(r[3] for r in rows), 1)])
+    return rows, visit_chats
+
+
 with gr.Blocks(title="Financial Assistant", fill_height=True) as demo:
     gr.Markdown("## Financial Assistant\n"
                 "Ask about US public companies' financial results. The values come from the companies' "
                 "10-K and 10-Q reports on SEC. Questions and answers are saved anonymously to monitor and "
                 "improve the assistant.")
     chat_id = gr.State(new_chat_id)
-    # the chat fills the window's height and scrolls inside, so the page itself never scrolls
-    # buttons=[]: no share, copy or copy-all icons on the chat ("New chat" clears it)
-    chat = gr.Chatbot(show_label=False, elem_id="chat", scale=1, buttons=[])
-    with gr.Row():
-        box = gr.Textbox(placeholder="For example: What was Apple's revenue in 2024?", show_label=False,
-                         scale=8, autofocus=True)
-        send = gr.Button("Send", variant="primary", scale=1)
-        clear = gr.Button("New chat", scale=1)
-    gr.Examples(EXAMPLES, inputs=box, label="Examples")
+    visit_chats = gr.State(list)   # the chat IDs of this visit, for the Usage tab
+    with gr.Tab("Chat"):
+        # the chat fills the window's height and scrolls inside, so the page itself never scrolls
+        # buttons=[]: no share, copy or copy-all icons on the chat ("New chat" clears it)
+        chat = gr.Chatbot(show_label=False, elem_id="chat", scale=1, buttons=[])
+        with gr.Row():
+            box = gr.Textbox(placeholder="For example: What was Apple's revenue in 2024?", show_label=False,
+                             scale=8, autofocus=True)
+            send = gr.Button("Send", variant="primary", scale=1)
+            clear = gr.Button("New chat", scale=1)
+        gr.Examples(EXAMPLES, inputs=box, label="Examples")
+    with gr.Tab("Usage"):
+        gr.Markdown("Your questions during this visit, with the tokens the model used and the time each took.")
+        usage = gr.Dataframe(headers=USAGE_COLUMNS, interactive=False, show_label=False)
 
     # show_progress="hidden": the chat shows its own step messages, so Gradio's loading dots are not needed;
     # after the answer, the chart offer is added inside the chat when a chart could help
     for event in (box.submit, send.click):
         event(respond, [box, chat, chat_id], [chat, box, chat_id], show_progress="hidden").then(
-            chart_offer, [chat, chat_id], chat, show_progress="hidden")
+            chart_offer, [chat, chat_id], chat, show_progress="hidden").then(
+            update_usage, [chat_id, visit_chats], [usage, visit_chats], show_progress="hidden")
     chat.option_select(show_chart, [chat, chat_id], chat, show_progress="hidden")
     clear.click(new_chat, None, [chat, box, chat_id])
 
