@@ -10,6 +10,9 @@
 
 Ask questions about US public companies in plain English, such as *"What was Microsoft's free cash flow from 2022 to 2024?"*, and get answers built from the companies' real SEC 10-K and 10-Q filings, with every value traced back to its report.
 
+<img width="2618" height="1434" alt="image" src="https://github.com/user-attachments/assets/651cb3bb-fe6c-4277-ad37-bb5ef109d3d9" />
+
+
 ## 🧩 The project in three parts
 
 | Part | What it is |
