@@ -1,4 +1,4 @@
 mcp<2
 requests
-beautifulsoup4
+beautifulsoup4>=4.13   # xbrl_method reads only the needed tags (ElementFilter)
 yfinance

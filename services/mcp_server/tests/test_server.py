@@ -17,8 +17,8 @@ def test_get_report_requires_at_least_one_period():
     assert "Provide at least one period" in result["error"]
 
 
-def test_list_periods_unknown_ticker():
+def test_find_report_unknown_ticker():
     # needs a real network call, to fetch SEC's real ticker list and
     # confirm this one genuinely isn't in it
-    result = server.list_periods("NOTREALTICKERXYZ")
-    assert result == {"error": "Ticker 'NOTREALTICKERXYZ' not found."}
+    result = server.find_report("NOTREALTICKERXYZ", 2024, "FY")
+    assert result == {"error": "Ticker 'NOTREALTICKERXYZ' not found. Use search_company to find the ticker."}
