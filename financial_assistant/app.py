@@ -11,12 +11,13 @@ there are values to compare, a message after the answer asks "Would you like to 
 a chart?" with a "Yes, show chart" option.
 
 Run: python app.py, then open the address it prints. By default it uses Gemma 4 31B through
-Hugging Face (needs HF_TOKEN). When the credit left is below HF_MIN_CREDIT (default $0.10; if it
+Hugging Face (needs HF_TOKEN). When the credit left is below HF_MIN_CREDIT (default $0.20; if it
 can't be read, this month's estimated cost reaches HF_MONTHLY_BUDGET, default $1.80),
 or Hugging Face refuses for the account's limit, users are told to try again next month.
 """
 import argparse
 import os
+import threading
 import time
 from datetime import date
 
@@ -43,6 +44,34 @@ monitoring.restore_from_bucket()   # on the Space: the saved history comes back 
 MODEL = app_model(choose_model())
 MODEL_NAME = choose_model()[1].split("/")[-1]   # e.g. gemma-4-26b-a4b-it, saved by monitoring
 GRAPH = build_graph(MODEL)
+
+# questions one visitor (IP address) may ask, so no one can use up the monthly credit by sending many
+PER_MINUTE = 4
+PER_DAY = 12
+LIMIT_MESSAGE = "You've reached the question limit for now. Please try again a little later."
+asked = {}   # visitor: the times of their questions in the last day (kept in memory; a restart clears it)
+asked_lock = threading.Lock()
+
+
+def visitor(request):
+    """The visitor's IP address. On the Space the app is behind a proxy, which passes it on in
+    the x-forwarded-for header."""
+    if request is None:
+        return "local"
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "local")
+
+
+def over_limit(who, now):
+    """True when this visitor already asked PER_MINUTE questions in the last minute or PER_DAY in the
+    last day; otherwise this question is counted and False is returned."""
+    with asked_lock:
+        times = [asked_at for asked_at in asked.get(who, []) if now - asked_at < 24 * 60 * 60]
+        if sum(now - asked_at < 60 for asked_at in times) >= PER_MINUTE or len(times) >= PER_DAY:
+            asked[who] = times
+            return True
+        asked[who] = times + [now]
+        return False
 
 # what the chat shows while the step after each finished step runs
 NEXT_STEP = {
@@ -184,7 +213,7 @@ def budget_used_up():
     return monitoring.month_cost() >= MONTHLY_BUDGET
 
 
-def respond(message, chat, chat_id):
+def respond(message, chat, chat_id, request: gr.Request = None):
     """Runs the message through the graph step by step, showing the running
     step, then the answer and its details."""
     message = message.strip()
@@ -199,6 +228,12 @@ def respond(message, chat, chat_id):
     steps = []
     chart_asked = False
     started = time.time()
+    if over_limit(visitor(request), started):
+        # too many questions from this visitor: no model call, so nothing is billed
+        chat[-1] = {"role": "assistant", "content": LIMIT_MESSAGE}
+        yield chat, "", chat_id
+        record(chat_id, message, started, "question limit", LIMIT_MESSAGE, "visitor's question limit reached")
+        return
     if budget_used_up():
         # this month's amount for the paid model is (almost) spent: no model call, so nothing is billed
         chat[-1] = {"role": "assistant", "content": MESSAGES["usage limit"]}
@@ -356,7 +391,7 @@ with gr.Blocks(title="Financial Assistant", fill_height=True) as demo:
     gr.Markdown("## Financial Assistant\n"
                 "Ask about US public companies' financial results. The values come from the companies' "
                 "10-K and 10-Q reports on SEC. Questions and answers are saved anonymously to monitor and "
-                "improve the assistant.")
+                "improve the assistant, so please don't enter personal information. This is not financial advice.")
     chat_id = gr.State(new_chat_id)
     visit_chats = gr.State(list)   # the chat IDs of this visit, for the Usage tab
     with gr.Tab("Chat"):

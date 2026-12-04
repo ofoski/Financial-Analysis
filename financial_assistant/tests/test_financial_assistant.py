@@ -13,6 +13,7 @@ import charts
 import errors
 import resolver
 from agent import read_reply
+from extractor import Extraction, missing_info
 from judge import judge
 from values import add_up
 
@@ -238,3 +239,22 @@ def test_judge_sees_missing_reason():
     judge(model, "JPM gross profit 2024?", [value], [], "Not reported", "2026-12-03")
     assert "a bank doesn't report gross profit" in model.prompt
     assert "FASB rule: banks report net interest income" in model.prompt
+
+
+def test_huge_calculation_stops():
+    """14. A huge power stops at once as "too large" instead of freezing the app; normal powers work."""
+    assert round(calculator.evaluate("(1 + 0.05) ** 10"), 4) == 1.6289
+    assert round(calculator.evaluate("(200 / 100) ** (1 / 5) - 1"), 4) == 0.1487   # CAGR over 5 years
+    with pytest.raises(OverflowError):
+        calculator.evaluate("9 ** 9 ** 9")
+    result = calculator.calculate("[Revenue] * 9 ** 9 ** 9", {"Revenue": 100.0})
+    assert result["status"] == "too_large"
+
+
+def test_question_size_cap():
+    """15. A question about more than MAX_PAIRS company x period pairs is asked to be smaller."""
+    years = [{"year": year, "period": "FY"} for year in range(2015, 2025)]   # 10 years
+    small = Extraction(companies=["Apple"], periods=years, variables=["Revenue"])
+    big = Extraction(companies=["Apple", "Microsoft"], periods=years, variables=["Revenue"])
+    assert missing_info(small) == ""
+    assert "at most 10" in missing_info(big)

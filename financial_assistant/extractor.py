@@ -27,7 +27,7 @@ MAIN_MODEL = ("huggingface", "google/gemma-4-31B-it:deepinfra")
 MONTHLY_BUDGET = float(os.environ.get("HF_MONTHLY_BUDGET", "1.80"))
 # the app stops when the Hugging Face credit left (monitoring.remaining_credit) is below this many dollars;
 # MONTHLY_BUDGET is only used when that number can't be read
-MIN_CREDIT = float(os.environ.get("HF_MIN_CREDIT", "0.10"))
+MIN_CREDIT = float(os.environ.get("HF_MIN_CREDIT", "0.20"))
 # the Cloudflare accounts used, in order: the endings of their settings, e.g. "_2" means
 # CLOUDFLARE_ACCOUNT_ID_2 and CLOUDFLARE_API_TOKEN_2. Account 5 (_5) is kept as a reserve, not used.
 CLOUDFLARE_ACCOUNTS = ["", "_2", "_3", "_4"]
@@ -165,6 +165,11 @@ ROLE = ("I'm a financial assistant for US public companies. I can look up financ
         "\"What was Apple's revenue in 2024?\"")
 
 
+# the most company x period pairs one question can ask for: each pair is a report to download and read,
+# so a much bigger question would be slow and use up the monthly credit
+MAX_PAIRS = 10
+
+
 def missing_info(extraction):
     """What the question doesn't say, as one message to the user, e.g.
     'Please tell me the company and the year or quarter, for example: ...'.
@@ -182,6 +187,10 @@ def missing_info(extraction):
     if not extraction.variables and not extraction.metrics and not extraction.unsupported:
         missing.append("which financial value you want")
     if not missing:
+        pairs = len(extraction.companies) * len(extraction.periods)
+        if pairs > MAX_PAIRS:
+            return (f"That's {pairs} company and period combinations; please ask about at most {MAX_PAIRS} "
+                    "at a time, for example 2 companies over 5 years.")
         return ""
     if len(missing) == 1:
         text = missing[0]

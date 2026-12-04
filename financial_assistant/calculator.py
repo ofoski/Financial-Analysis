@@ -113,12 +113,24 @@ def get_formulas(model, question, values, company_names=None, metrics=None):
     return []
 
 
+# a number in an expression, e.g. 12, 3.5 or 3.9e+11
+NUMBER = re.compile(r"\d+\.?\d*(?:[eE][-+]?\d+)?|\.\d+(?:[eE][-+]?\d+)?")
+
+
+def evaluate(expression):
+    """Works out an expression of numbers and + - * / ** ( ). Every number is made a decimal (float)
+    first: Python's whole numbers have no size limit, so 9**9**9 would run for minutes and freeze the
+    app, while a float result above about 1e308 stops at once with OverflowError."""
+    expression = NUMBER.sub(lambda number: repr(float(number.group())), expression)
+    return eval(expression, {"__builtins__": {}}, {})  # noqa: S307
+
+
 def calculate(formula, numbers):
     """Works out a checked formula. numbers: {name: value or None}.
 
     Returns {"value": ..., "status": ...} where status is 'found', 'missing'
     (a value isn't available, the names are in "missing") or
-    'division_by_zero'."""
+    'division_by_zero' or 'too_large' (the result is too large to work out)."""
     missing = [name for name in names_in(formula) if numbers.get(name) is None]
     if missing:
         return {"value": None, "status": "missing", "missing": missing}
@@ -128,9 +140,11 @@ def calculate(formula, numbers):
         expression = expression.replace(f"[{name}]", f"({float(numbers[name])})")
     try:
         # check_formula made sure only numbers and + - * / ( ) are left
-        value = eval(expression, {"__builtins__": {}}, {})  # noqa: S307
+        value = evaluate(expression)
     except ZeroDivisionError:
         return {"value": None, "status": "division_by_zero"}
+    except OverflowError:
+        return {"value": None, "status": "too_large"}
     return {"value": value, "status": "found"}
 
 

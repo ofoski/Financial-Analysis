@@ -21,6 +21,7 @@ from langchain_core.tools import tool
 
 import resolver
 import values
+from calculator import evaluate
 from structure import filing_structure
 
 MAX_ROUNDS = 6   # model turns that may ask for tools; a turn can ask for several tools at once
@@ -122,9 +123,11 @@ def make_tools(reports):
         if any(character not in "0123456789.+-*/() eE" for character in expression):
             return {"error": "only numbers, + - * / and parentheses are allowed"}
         try:
-            return {"result": eval(expression, {"__builtins__": {}}, {})}  # noqa: S307
+            return {"result": evaluate(expression)}
         except (SyntaxError, ZeroDivisionError) as error:
             return {"error": str(error)}
+        except OverflowError:
+            return {"error": "the result is too large to work out"}
 
     return [get_statement, get_shares, get_price, calculate]
 
