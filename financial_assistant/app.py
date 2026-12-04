@@ -22,6 +22,7 @@ import time
 from datetime import date
 
 import gradio as gr
+from starlette.middleware import Middleware
 
 import monitoring
 from errors import MESSAGES, error_kind, log_error
@@ -418,10 +419,57 @@ with gr.Blocks(title="Financial Assistant", fill_height=True) as demo:
     chat.option_select(show_chart, [chat, chat_id], chat, show_progress="hidden")
     clear.click(new_chat, None, [chat, box, chat_id])
 
+# the link preview (e.g. on LinkedIn): Gradio's page names itself "Gradio" with Gradio's picture, read by sites
+# that don't run JavaScript, so the page is changed before it is sent: our title, description and picture
+PREVIEW_TITLE = "Financial Assistant"
+PREVIEW_TEXT = "Ask questions about US public companies, answered from their SEC filings."
+PREVIEW_IMAGE = "https://raw.githubusercontent.com/ofoski/Financial-Analysis/main/financial_assistant/assets/preview.png"
+GRADIO_IMAGE = "https://raw.githubusercontent.com/gradio-app/gradio/main/js/_website/src/lib/assets/img/header-image.jpg"
+
+
+def preview_card(page):
+    """The page with our preview title, description and picture instead of Gradio's."""
+    return (page.replace(GRADIO_IMAGE, PREVIEW_IMAGE)
+            .replace('property="og:image" content=""', f'property="og:image" content="{PREVIEW_IMAGE}"')
+            .replace('name="twitter:image" content=""', f'name="twitter:image" content="{PREVIEW_IMAGE}"')
+            .replace('content="Gradio"', f'content="{PREVIEW_TITLE}"')
+            .replace("Click to try out the app!", PREVIEW_TEXT))
+
+
+class PreviewCard:
+    """Changes only the main page ("/") with preview_card; every other request (the chat, its updates,
+    files) passes through untouched. A page it can't read (e.g. compressed) is sent unchanged."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/":
+            await self.app(scope, receive, send)
+            return
+        start, parts = {}, []
+
+        async def send_changed(message):
+            if message["type"] == "http.response.start":
+                start.update(message)
+                return
+            parts.append(message.get("body", b""))
+            if message.get("more_body"):
+                return
+            page = b"".join(parts)
+            if b"og:title" in page:
+                page = preview_card(page.decode("utf-8")).encode("utf-8")
+            headers = [(name, value) for name, value in start["headers"] if name.lower() != b"content-length"]
+            await send({**start, "headers": headers + [(b"content-length", str(len(page)).encode())]})
+            await send({"type": "http.response.body", "body": page})
+
+        await self.app(scope, receive, send_changed)
+
 if __name__ == "__main__":
     # on your computer a browser tab opens by itself; on a Hugging Face Space (SPACE_ID is set) the page is
     # served by Hugging Face, so no tab is opened
     # ssr_mode=False: no server-side rendering helper, whose shutdown printed harmless
     # "Exception ignored ... Invalid file descriptor" lines in the Space's logs
     demo.launch(theme=gr.themes.Default(primary_hue="slate", neutral_hue="slate"), css=CSS,
-                inbrowser=not os.environ.get("SPACE_ID"), ssr_mode=False)
+                inbrowser=not os.environ.get("SPACE_ID"), ssr_mode=False,
+                app_kwargs={"middleware": [Middleware(PreviewCard)]})
