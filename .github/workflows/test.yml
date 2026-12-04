@@ -1,6 +1,14 @@
 name: Test
 
-on: [push, pull_request, workflow_dispatch]
+# the MCP server's tests: run only when the MCP server changes
+on:
+  push:
+    paths:
+      - "services/mcp_server/**"
+  pull_request:
+    paths:
+      - "services/mcp_server/**"
+  workflow_dispatch:
 
 jobs:
   mcp-server:
