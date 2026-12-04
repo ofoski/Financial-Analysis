@@ -19,7 +19,7 @@ Ask questions about US public companies in plain English, such as *"What was Mic
 |---|---|
 | **Financial Assistant** (`financial_assistant/`, version 2) | A chat app. An LLM pipeline reads the question, finds the company and its filing, picks the right line items, calculates metrics and writes the answer. Runs Gemma 4 31B through Hugging Face, with monitoring and a monthly cost stop. [Live demo](https://ofoski-financial-assistant.hf.space). |
 | **Variable Lookup** (`variable_lookup/`, version 1) | The first version: pick a company, period and variables from dropdowns; a fine-tuned Qwen2.5-3B (QLoRA, 4-bit) picks the line items. [Live demo](https://huggingface.co/spaces/Ofoski/filing-variable-lookup). |
-| **MCP server** (`services/mcp_server/`) | Three tools (`list_periods`, `get_report`, `get_stock_price`) that let an AI agent such as Claude read SEC filings and stock prices and do the analysis itself. |
+| **MCP server** (`services/mcp_server/`) | Five tools (`search_company`, `find_report`, `get_report`, `get_shares_outstanding`, `get_prices`) that let an AI agent such as Claude find a company, read its SEC filings, shares and split-adjusted stock prices, and do the analysis itself. A judge agent (`.claude/agents/financial-evaluator.md`) can check the answer like a senior financial analyst. |
 
 ## ⚙️ How the Financial Assistant works
 
@@ -117,7 +117,7 @@ python app.py
 pip install -r services/mcp_server/requirements.txt
 python services/mcp_server/server.py
 ```
-Then open Claude Code in this folder (`.mcp.json` points to the server) and ask a question.
+Set `SEC_USER_AGENT` (your name and email) first, as SEC asks. The server runs at `http://localhost:8000`; then open Claude Code in this folder (`.mcp.json` points to the server) and ask a question.
 
 ## ⚠️ Limitations
 
