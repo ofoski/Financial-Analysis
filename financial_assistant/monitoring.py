@@ -86,7 +86,7 @@ def note_cache_hit():
 
 
 # the steps, in the order of the steps table's columns
-STEPS = ["rewrite", "extract", "resolve", "format_layer", "values", "calculate", "answer"]
+STEPS = ["rewrite", "extract", "resolve", "format_layer", "values", "calculate", "answer", "judge", "agent"]
 
 
 def periods_text(periods):
@@ -139,8 +139,45 @@ def calculate_text(state):
 
 # the output row: what each step produced. rewrite and answer are left empty: the complete
 # question and the answer are already in the questions table
+def all_verdicts(state):
+    """Every judge verdict of the turn, in order: [(who, {"verdict", "reason"})], who being "workflow",
+    "agent try 1" or "agent try 2"."""
+    verdicts = [("workflow", state["verdict"])] if state.get("verdict") else []
+    for result in state.get("agent_answers") or []:
+        verdicts += [(f"agent try {n}", v) for n, v in enumerate(result.get("agent_verdicts") or [], 1)]
+    return verdicts
+
+
+def judge_text(state):
+    """Every judge verdict with its reason: 'workflow fail: ... | agent try 1 pass: ...'."""
+    return " | ".join(f"{who} {v['verdict']}: {v.get('reason', '')}" for who, v in all_verdicts(state))
+
+
+def judge_summary(state):
+    """The questions table's summary of the judge and the agent: path, judge fails, agent tries and
+    verified (whether the answer shown passed the judge; empty when the judge didn't run)."""
+    verdicts = all_verdicts(state)
+    tries = sum(1 for who, _ in verdicts if who.startswith("agent"))
+    path = " > ".join(["workflow"] + ["agent"] * tries) if state.get("verdict") else ("agent" if tries else "")
+    verified = "yes" if verdicts and verdicts[-1][1]["verdict"] == "pass" else ("no" if verdicts else "")
+    return {"path": path, "judge_fails": sum(1 for _, v in verdicts if v["verdict"] == "fail"),
+            "agent_tries": tries, "verified": verified}
+
+
+def agent_text(state):
+    """The agent's tool calls per try: 'agent try 1: | get_price {...} | ... | agent try 2: | ...'
+    (its verdicts are in the judge column)."""
+    parts = []
+    for result in state.get("agent_answers", []):
+        for n, calls in enumerate(result.get("tries_calls") or [result.get("tool_calls", [])], 1):
+            parts.append(f"agent try {n}:")
+            parts += [f"{call['tool']} {call['args']}" for call in calls]
+    return " | ".join(parts)
+
+
 STEP_OUTPUT = {"extract": extract_text, "resolve": resolve_text, "format_layer": format_text,
-               "values": values_text, "calculate": calculate_text}
+               "values": values_text, "calculate": calculate_text, "judge": judge_text,
+               "agent": agent_text}
 
 
 def record_question(chat_id, message, started, state, status, answer, model, error=None):
@@ -169,13 +206,13 @@ def record_question(chat_id, message, started, state, status, answer, model, err
                 "total_input_tokens": sum(rows["input tokens"].values()),
                 "total_output_tokens": sum(rows["output tokens"].values()),
                 "prompt_version": cache.PROMPT_VERSION, "peak_memory_mb": memory_mb("VmHWM"),
-                "total_cost": round(sum(c.get("cost") or 0 for c in calls), 8)}
+                "total_cost": round(sum(c.get("cost") or 0 for c in calls), 8), **judge_summary(state)}
     return save_question(question, rows)
 
 
 QUESTION_COLUMNS = ["asked_at", "chat_id", "message", "question", "answer", "status", "error", "model", "cache_used",
                     "total_seconds", "total_input_tokens", "total_output_tokens", "prompt_version", "peak_memory_mb",
-                    "total_cost"]
+                    "total_cost", "path", "judge_fails", "agent_tries", "verified"]
 
 
 def connect():
@@ -191,18 +228,24 @@ def connect():
             id INTEGER PRIMARY KEY, asked_at TEXT, chat_id TEXT, message TEXT, question TEXT, answer TEXT,
             status TEXT, error TEXT, model TEXT, cache_used TEXT, total_seconds REAL,
             total_input_tokens INTEGER, total_output_tokens INTEGER, prompt_version TEXT, peak_memory_mb REAL,
-            total_cost REAL);
+            total_cost REAL, path TEXT, judge_fails INTEGER, agent_tries INTEGER, verified TEXT);
         CREATE TABLE IF NOT EXISTS steps (
             id INTEGER REFERENCES questions(id), measure TEXT,
-            rewrite, extract, resolve, format_layer, "values", calculate, answer,
+            rewrite, extract, resolve, format_layer, "values", calculate, answer, judge, agent,
             PRIMARY KEY (id, measure));
     """)
     # a database made before the memory or cost column existed gets it now (its old rows stay empty there)
     existing = [row[1] for row in connection.execute("PRAGMA table_info(questions)")]
     if "peak_memory_mb" not in existing:
         connection.execute("ALTER TABLE questions ADD COLUMN peak_memory_mb REAL")
-    if "total_cost" not in existing:
-        connection.execute("ALTER TABLE questions ADD COLUMN total_cost REAL")
+    for column, kind in [("total_cost", "REAL"), ("path", "TEXT"), ("judge_fails", "INTEGER"),
+                         ("agent_tries", "INTEGER"), ("verified", "TEXT")]:
+        if column not in existing:
+            connection.execute(f"ALTER TABLE questions ADD COLUMN {column} {kind}")
+    step_columns = [row[1] for row in connection.execute("PRAGMA table_info(steps)")]
+    for column in ("judge", "agent"):
+        if column not in step_columns:
+            connection.execute(f"ALTER TABLE steps ADD COLUMN {column}")
     old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - KEEP_DAYS * 24 * 60 * 60))
     connection.execute("DELETE FROM steps WHERE id IN (SELECT id FROM questions WHERE asked_at < ?)", (old,))
     connection.execute("DELETE FROM questions WHERE asked_at < ?", (old,))
@@ -216,14 +259,12 @@ def save_question(question, rows):
                     cache_used="yes" if question.get("cache_used") else "no")
     with connect() as connection:
         cursor = connection.execute(
-            "INSERT INTO questions (asked_at, chat_id, message, question, answer, status, error, model, cache_used, "
-            "total_seconds, total_input_tokens, total_output_tokens, prompt_version, peak_memory_mb, total_cost) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            f"INSERT INTO questions ({', '.join(QUESTION_COLUMNS)}) VALUES ({', '.join('?' * len(QUESTION_COLUMNS))})",  # noqa: S608
             [question.get(column) for column in QUESTION_COLUMNS])
         question_id = cursor.lastrowid
         connection.executemany(
-            'INSERT INTO steps (id, measure, rewrite, extract, resolve, format_layer, "values", calculate, answer) '
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            'INSERT INTO steps (id, measure, rewrite, extract, resolve, format_layer, "values", calculate, answer, '
+            "judge, agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [[question_id, measure] + [values.get(step) for step in STEPS] for measure, values in rows.items()])
     # uploaded in the background, so the user doesn't wait for it
     threading.Thread(target=copy_to_bucket, daemon=True).start()

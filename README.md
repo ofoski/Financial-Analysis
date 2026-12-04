@@ -23,12 +23,43 @@ Ask questions about US public companies in plain English, such as *"What was Mic
 
 ## ⚙️ How the Financial Assistant works
 
-A LangGraph pipeline of seven steps, with conversation memory:
+A LangGraph workflow of seven steps, with conversation memory, checked by an LLM judge, and a fallback agent for the questions the workflow can't answer well:
 
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'lineColor': '#57606a', 'primaryTextColor': '#1f2328', 'fontSize': '14px'}, 'flowchart': {'curve': 'basis', 'nodeSpacing': 45, 'rankSpacing': 70, 'padding': 12}}}%%
+flowchart LR
+    Q([Question]) --> W[Workflow]
+    W --> J{Judge}
+    J --> OK([Answer shown])
+    J --> AG[Agent]
+    AG --> J2{Judge}
+    J2 --> OK
+    J2 --> AG
+    J2 --> NV([Shown as not fully verified])
+
+    classDef judge fill:#fff3cd,stroke:#d4a017
+    classDef agent fill:#e3f2fd,stroke:#1e88e5
+    classDef work fill:#f6f8fa,stroke:#8c959f
+    class J,J2 judge
+    class AG agent
+    class W work
+    linkStyle 2,5 stroke:#2da44e,stroke-width:2px
+    linkStyle 3,6,7 stroke:#cf222e,stroke-width:2px
 ```
-rewrite ─┬─ just a reply ("thanks", "yes, show the chart") ─► end
-         └─► extract ─┬─ information missing (e.g. no year) ─► answer asks for it
-                      └─► resolve → format layer → values → calculate → answer
+
+🟩 pass · 🟥 fail (the agent gets one retry)
+
+**The workflow:**
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'lineColor': '#57606a', 'primaryTextColor': '#1f2328', 'fontSize': '14px'}, 'flowchart': {'curve': 'basis', 'nodeSpacing': 45, 'rankSpacing': 70, 'padding': 12}}}%%
+flowchart LR
+    R[Rewrite] --> X[Extract] --> RS[Resolve] --> F[Format layer] --> V[Values] --> C[Calculate] --> AN[Answer]
+    R -.->|just a reply| E1([Reply])
+    X -.->|information missing| A1([Ask the user])
+
+    classDef work fill:#f6f8fa,stroke:#8c959f
+    class R,X,RS,F,V,C,AN work
 ```
 
 1. **Rewrite:** reads the conversation and turns a follow-up ("and in 2023?") into a complete question; a message that needs no lookup ends here.
@@ -38,6 +69,10 @@ rewrite ─┬─ just a reply ("thanks", "yes, show the chart") ─► end
 5. **Values:** reads the statement from the filing and has the model pick the line item(s) for each variable.
 6. **Calculate:** computes metrics such as margins, ratios and growth.
 7. **Answer:** writes the answer, with a details table of values and sources, and a chart when it helps.
+8. **Judge:** a separate LLM checks the answer before it's shown: the line items and their tags, the formula and the answer, using its own finance knowledge (not the arithmetic).
+9. **Agent:** when the judge fails the answer, an agent answers instead, with tools to read any statement line of any year, the shares outstanding, the split-adjusted share price and a calculator. Its answer is judged too, with one retry; if it still fails, the answer says it couldn't be fully verified. This covers valuation (P/E, P/B, EV/EBITDA, dividend yield and more) and ratio analysis (ROE, ROIC, cash conversion cycle and more).
+
+Simple questions stay on the fast pipeline (a few seconds, under $0.001); only the ones it gets wrong or can't do go to the agent.
 
 ## 📊 Results
 
@@ -52,7 +87,7 @@ Counting the same value reached through other line items as correct, version 2 r
 
 ## 📈 Monitoring and cost
 
-Every question is saved anonymously (tokens, time, cost and memory, per question and per step) to a private store. Visitors see their own usage in a **Usage** tab. A private admin page shows the remaining Hugging Face credit, tokens, average time and unanswered questions. The app stops answering before the monthly credit runs out, so it can never be billed beyond it.
+Every question is saved anonymously (tokens, time, cost and memory, per question and per step) to a private store, with the path it took (pipeline or agent), how often the judge failed it, the agent's tries, and whether the answer shown was verified. Visitors see their own usage in a **Usage** tab. A private admin page shows the remaining Hugging Face credit, tokens, average time and unanswered questions, and each question's steps: the judge's reasons and the agent's tool calls. The app stops answering before the monthly credit runs out, so it can never be billed beyond it.
 
 ## 💻 Running it yourself
 
@@ -89,6 +124,7 @@ Then open Claude Code in this folder (`.mcp.json` points to the server) and ask 
 - **US filers only:** only 10-K and 10-Q reports are read, so companies that file 20-F or 40-F (mostly outside the US) aren't supported.
 - **Recent reports only:** the numbers are read from labels inside each report (Inline XBRL), which the SEC required from 2019 to 2021 depending on company size, so older reports can't be read.
 - **The company's own mistakes:** a report tagged with the wrong fiscal year, for example, can make that period unavailable.
+- **Composite scores:** scores built from many lines and rules, such as the Altman Z-score or Piotroski F-score, are often not answered reliably; they're usually marked as not fully verified.
 
 ## 📁 Project structure
 

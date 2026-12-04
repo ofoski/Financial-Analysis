@@ -298,6 +298,24 @@ def report_date(cik, filing_id):
     return None
 
 
+def filing_date(cik, filing_id):
+    """The date the filing was sent to SEC, from the same small header file as report_date:
+    the line '<FILING-DATE>20241101' -> '2024-11-01'. A report's per-share numbers (shares,
+    EPS) are on the share basis of this day, which matters when a stock split came later."""
+    saved = cache.get(f"filing_date:{filing_id}")
+    if saved is not None:
+        return saved
+    url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{filing_id.replace('-', '')}/{filing_id}.hdr.sgml"
+    resp = get_from_sec(url)
+    if resp is None:
+        return None
+    for line in resp.text.splitlines():
+        if line.startswith("<FILING-DATE>"):
+            digits = line.replace("<FILING-DATE>", "").strip()
+            return cache.put(f"filing_date:{filing_id}", f"{digits[:4]}-{digits[4:6]}-{digits[6:]}")
+    return None
+
+
 def main_report(cik, filing_id):
     """Step 3: the main report's file name, from the filing folder's file list.
     It is the file that also has an XBRL copy named '<name>_htm.xml'."""

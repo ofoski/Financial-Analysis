@@ -52,10 +52,11 @@ NEXT_STEP = {
     "format_layer": "Reading the values from the reports…",
     "values": "Calculating…",
     "calculate": "Writing the answer…",
+    "answer": "Checking the answer…",   # the judge checks the answer before it is shown
 }
 # the step that runs after each finished step, to name the step that failed in the log
 FOLLOWING = {"rewrite": "extract", "extract": "resolve", "resolve": "format_layer", "format_layer": "values",
-             "values": "calculate", "calculate": "answer"}
+             "values": "calculate", "calculate": "answer", "answer": "judge", "judge": "agent", "agent": "answer"}
 
 # one text size for the whole chat (questions, answers and details), a little smaller than Gradio's default
 # Gradio's footer ("Use via API · Built with Gradio · Settings") is hidden
@@ -99,6 +100,43 @@ def amount(value):
     if value["variable"] in ("EPS Diluted", "Price"):
         return f"${value['value']:,.2f}"
     return money(value["value"])
+
+
+# the agent's tools, as the user reads them in the details
+TOOL_SOURCES = {"get_price": "share price", "get_shares": "cover page", "calculate": "calculated"}
+
+
+def plain_number(value):
+    """A number the agent used, readable: 344.76 billion, 2.80 million, or as it is when small
+    (a ratio or a price). No unit is added, since it can be dollars, shares or a ratio."""
+    if not isinstance(value, (int, float)):
+        return str(value)
+    for size, word in [(1e12, "trillion"), (1e9, "billion"), (1e6, "million")]:
+        if abs(value) >= size:
+            return f"{value / size:,.2f} {word}"
+    return f"{value:,.4f}".rstrip("0").rstrip(".") if abs(value) < 1000 else f"{value:,.0f}"
+
+
+def agent_details(state):
+    """The details under the agent's answer, as Markdown: each number it used with its source, and
+    its formula. Empty when the agent didn't answer."""
+    results = [r for r in state.get("agent_answers") or [] if r.get("values")]
+    if not results:
+        return ""
+    lines = ["| Company | Value | Period | Amount | Source |", "|---|---|---|---|---|"]
+    for result in results:
+        for v in result["values"]:
+            if not isinstance(v, dict):
+                continue
+            source = str(v.get("source", ""))
+            source = TOOL_SOURCES.get(source, source if " " in source or not source else f"`{source}`")
+            lines.append(f"| {v.get('company', '')} | {v.get('name', '')} | {v.get('period', '')} | "
+                         f"{plain_number(v.get('value'))} | {source} |")
+    text = "\n".join(lines)
+    formulas = [r["formula"] for r in results if r.get("formula")]
+    if formulas:
+        text += "\n\n**Formula**\n\n" + "\n".join(f"- {f}" for f in formulas)
+    return text
 
 
 def details(state):
@@ -195,11 +233,9 @@ def respond(message, chat, chat_id):
             if step in NEXT_STEP:
                 chat[-1] = {"role": "assistant", "content": NEXT_STEP[step]}
                 yield chat, "", chat_id
-            elif step == "answer":
-                # the answer is shown as soon as it's written; the chart step runs after it
-                chat[-1] = {"role": "assistant", "content": update["answer"]["answer"]}
-                if chart_asked and "values" in steps:
-                    chat.append({"role": "assistant", "content": "Drawing the chart…"})
+            elif step == "judge" and update["judge"]["verdict"]["verdict"] == "fail":
+                # the judge didn't pass the workflow's answer: the agent works on the question
+                chat[-1] = {"role": "assistant", "content": "Looking into this further…"}
                 yield chat, "", chat_id
     except Exception as error:  # noqa: BLE001
         # the full error goes to logs/errors.log; the user sees a short message for its kind
@@ -213,7 +249,11 @@ def respond(message, chat, chat_id):
         return
 
     state = GRAPH.get_state(config).values
+    # the answer is shown only now, after the judge (and the agent if needed): never an unchecked draft
+    chat[-1] = {"role": "assistant", "content": state.get("answer", "")}
     if chart_asked and "values" in steps:
+        chat.append({"role": "assistant", "content": "Drawing the chart…"})
+        yield chat, "", chat_id
         chat.pop()   # "Drawing the chart…"
         # each chart under the answer; a chart that can't be drawn is logged, and the answer stays
         try:
@@ -223,6 +263,9 @@ def respond(message, chat, chat_id):
             log_error(error_kind(error), error, message, "chart", 1)
     if "values" in steps and state.get("values"):
         chat.append({"role": "assistant", "content": details(state),
+                     "metadata": {"title": "Details: values and sources", "status": "done"}})
+    elif agent_details(state):
+        chat.append({"role": "assistant", "content": agent_details(state),
                      "metadata": {"title": "Details: values and sources", "status": "done"}})
     yield chat, "", chat_id
     record(chat_id, message, started, "missing information" if state.get("missing") else "answered",

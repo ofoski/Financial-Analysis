@@ -3,6 +3,7 @@ Run from financial_assistant/:  pytest tests/"""
 import logging
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +12,8 @@ import calculator
 import charts
 import errors
 import resolver
+from agent import read_reply
+from judge import judge
 from values import add_up
 
 
@@ -199,3 +202,39 @@ def test_find_company(monkeypatch):
     assert resolver.find_company("AAPL")["name"] == "Apple Inc."
     assert resolver.find_company("Valvoline")["ticker"] == "VVV"
     assert resolver.find_company("TSM")["status"] == "not_supported"
+
+
+class FakeJudgeModel:
+    """Stands in for Gemma: always replies with the same text, no model call."""
+    def __init__(self, reply):
+        self.reply = reply
+
+    def invoke(self, prompt):
+        self.prompt = prompt
+        return SimpleNamespace(content=self.reply)
+
+
+def test_judge_reads_verdict():
+    """11. The judge's reply "pass" gives pass; a reply that isn't JSON counts as fail."""
+    model = FakeJudgeModel('```json\n{"verdict": "pass", "reason": "correct tag"}\n```')
+    assert judge(model, "Apple revenue 2024?", [], [], "$391B", "2026-12-03")["verdict"] == "pass"
+    model = FakeJudgeModel("I think it looks fine")
+    assert judge(model, "Apple revenue 2024?", [], [], "$391B", "2026-12-03")["verdict"] == "fail"
+
+
+def test_agent_reads_reply():
+    """12. The agent's answer is found also when the model writes text before the JSON."""
+    reply = read_reply('Here is the result: {"answer": "P/E is 37.5", "formula": "price / EPS"}')
+    assert reply["answer"] == "P/E is 37.5"
+    assert reply["formula"] == "price / EPS"
+    assert read_reply("no JSON at all")["answer"] == "no JSON at all"
+
+
+def test_judge_sees_missing_reason():
+    """13. A value that wasn't found reaches the judge with its reason and FASB rule."""
+    value = {"company": "JPM", "variable": "Gross Profit", "period": "FY2024", "status": "not_applicable",
+             "message": "a bank doesn't report gross profit", "rule": "banks report net interest income"}
+    model = FakeJudgeModel('{"verdict": "pass", "reason": "ok"}')
+    judge(model, "JPM gross profit 2024?", [value], [], "Not reported", "2026-12-03")
+    assert "a bank doesn't report gross profit" in model.prompt
+    assert "FASB rule: banks report net interest income" in model.prompt

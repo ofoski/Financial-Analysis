@@ -75,7 +75,7 @@ class Extraction(BaseModel):
     variables: list[str] = []
     metrics: list[Metric] = []
     unsupported: list[str] = []
-    chart: Literal["yes", "no"] = "no"
+    chart: Literal["yes", "no"] = "no"   # "agent": the fallback agent answers (agent.py)
 
 
 def cloudflare_model(model_name, ending):
@@ -171,14 +171,15 @@ def missing_info(extraction):
     An empty string means the question is complete and the next steps can run.
     If the question only asks for things that aren't supported (e.g. the number
     of employees), the message says so instead."""
-    if extraction.unsupported and not extraction.variables and not extraction.metrics:
+    # only unsupported items and no company: not a question about a company's finances
+    if extraction.unsupported and not extraction.variables and not extraction.metrics and not extraction.companies:
         return ROLE
     missing = []
     if not extraction.companies:
         missing.append("the company")
     if not extraction.periods:
         missing.append("the year or quarter")
-    if not extraction.variables and not extraction.metrics:
+    if not extraction.variables and not extraction.metrics and not extraction.unsupported:
         missing.append("which financial value you want")
     if not missing:
         return ""

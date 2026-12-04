@@ -47,7 +47,9 @@ from monitoring import note_cache_hit
 from answer import answer as write_answer
 from calculator import calculate_all
 from charts import figures
-from extractor import Extraction, app_model, extract, missing_info
+from agent import run_agent, shown_answer
+from judge import AGENT_DATA, judge, judge_model
+from extractor import MAIN_MODEL, Extraction, app_model, extract, huggingface_model, missing_info
 from formats import not_applicable, not_applicable_result
 from resolver import ask_official_name, choose_company, find_company, find_filing
 from rewrite import rewrite_question
@@ -103,6 +105,8 @@ class State(TypedDict, total=False):
     values: list
     problems: list          # what couldn't be found, each with a plain message
     calculations: list
+    agent_answers: list     # the fallback agent's results, one per company and report (agent node)
+    verdict: dict           # the judge's {"verdict", "reason"} on the workflow's method (judge node)
     answer: str
     seconds: dict           # time per node
 
@@ -139,7 +143,9 @@ def build_graph(model):
             "extract", [state["question"], state.get("today")],
             lambda: extract(model, state["question"], today=state.get("today")).model_dump()))
         variables = list(dict.fromkeys(list(extraction.variables) + [v for m in extraction.metrics for v in m.variables]))
+        # a new question: the last question's verdict and agent answers are cleared
         return {"extraction": extraction.model_dump(), "missing": missing_info(extraction), "variables": variables,
+                "verdict": {}, "agent_answers": [],
                 "seconds": timed(state, "extract", start)}
 
     def resolve_node(state):
@@ -208,10 +214,69 @@ def build_graph(model):
             state["extraction"]["metrics"])) if state["values"] else []
         return {"calculations": calculations, "seconds": timed(state, "calculate", start)}
 
+    # the fallback agent needs a chat model that can call tools (the app's own model, without its wrappers)
+    agent_model = huggingface_model(MAIN_MODEL[1]) if MAIN_MODEL[0] == "huggingface" else None
+
+    the_judge = judge_model()
+
+    def judge_node(state):
+        """The separate judge checks the workflow's method (formulas and values) before it is shown."""
+        start = time.time()
+        verdict = judge(the_judge, state["question"], state["values"], state["calculations"], state["answer"],
+                        state.get("today"))
+        return {"verdict": verdict, "seconds": timed(state, "judge", start)}
+
+    def checked_agent(question, reports, problems, today):
+        """The agent's answer to the whole question, for every company and report the workflow found,
+        checked by the judge; if it fails, one more try with the judge's reason.
+        "verified" says whether the answer shown passed the judge."""
+        def check(result):
+            """The judge's verdict on the agent's answer: its values and formula go in the same sections
+            as the workflow's (the assumptions with the formula)."""
+            values = [{"company": v.get("company", ""), "variable": v.get("name"), "period": v.get("period"),
+                       "value": v.get("value"), "tags": [str(v.get("source"))]}
+                      for v in result["values"] if isinstance(v, dict)]
+            formula = result["formula"] + (f" (assumptions: {result['assumptions']})" if result["assumptions"] else "")
+            calculations = [{"formula": formula}] if result["formula"] else []
+            return judge(the_judge, question, values, calculations, result["answer"] or "no answer", today, AGENT_DATA)
+
+        result = run_agent(agent_model, question, reports, today, problems)
+        first_calls = len(result["tool_calls"])   # the second try's calls come after these
+        verdicts = [check(result)]
+        if verdicts[-1]["verdict"] == "fail":
+            # the second try continues the first one's conversation, with the judge's reason
+            result = run_agent(agent_model, question, reports, today, problems, previous=result,
+                               reason=verdicts[-1]["reason"])
+            verdicts.append(check(result))
+        shown = shown_answer(result) if result["answer"] else None
+        return {"answer": shown, "tool_calls": result["tool_calls"], "verified": verdicts[-1]["verdict"] == "pass",
+                "agent_verdict": verdicts[-1], "agent_verdicts": verdicts,
+                "values": result["values"], "formula": result["formula"],
+                # the tool calls of each try, for monitoring
+                "tries_calls": [result["tool_calls"][:first_calls], result["tool_calls"][first_calls:]][:len(verdicts)]}
+
+    def agent_node(state):
+        """When the judge failed the workflow's answer: one agent run answers the whole question, with
+        tools for every company and report that resolve found (agent.run_agent)."""
+        start = time.time()
+        result = checked_agent(state["question"], state["filings"], state.get("problems", []), state.get("today"))
+        companies = ", ".join(dict.fromkeys(company["name"] for company, _ in state["filings"]))
+        agent_answers = [{"company": companies, "period": "", **result}]
+        return {"agent_answers": agent_answers, "values": [], "calculations": [], "skip": {},
+                "seconds": timed(state, "agent", start)}
+
     def answer_node(state):
         start = time.time()
         if state.get("missing"):
             reply = state["missing"]
+        elif state.get("agent_answers"):
+            # the agent's own answers, with no extra model call; anything not found is said too
+            lines = [(result["answer"] + ("" if result.get("verified") else
+                                          "\n\n(Note: this answer couldn't be fully verified.)"))
+                     if result["answer"] else f"{result['company']}: this question couldn't be answered."
+                     for result in state["agent_answers"]]
+            # what the workflow didn't find is in the agent's prompt, so its answer already covers it
+            reply = "\n\n".join(lines)
         else:
             inputs = [state["question"], state["values"], state["calculations"], state["problems"],
                       state["names"], state.get("tickers")]
@@ -221,12 +286,26 @@ def build_graph(model):
         # a chart is offered when the user didn't ask for one and the chart rules give one (charts.figures)
         offer = (not state.get("missing") and state["extraction"].get("chart") != "yes" and bool(figures(state)))
         remembered = f"{reply}\n\n{CHART_QUESTION}" if offer else reply
-        history = state.get("history", []) + [{"user": state["message"], "assistant": remembered}]
+        history = state.get("history", [])
+        if state.get("agent_answers") and state.get("verdict"):
+            history = history[:-1]   # the agent replaces the workflow's answer the judge failed
+        history = history + [{"user": state["message"], "assistant": remembered}]
         return {"answer": reply, "history": history, "offer_chart": offer, "seconds": timed(state, "answer", start)}
 
     def after_rewrite(state):
         """A reply to the user or a chart-only message ends the turn; a question goes on to the next steps."""
         return END if state.get("reply_only") or state.get("chart_only") else "extract"
+
+    def after_answer(state):
+        """The workflow's answer -> the judge; the agent's answer, or a message asking for missing
+        information -> done."""
+        if state.get("agent_answers") or state.get("missing") or not state.get("filings"):
+            return END
+        return "judge"
+
+    def after_judge(state):
+        """Pass -> the workflow's answer; fail -> the fallback agent."""
+        return "agent" if state["verdict"]["verdict"] == "fail" and agent_model is not None else END
 
     def after_extract(state):
         """Information missing -> straight to the answer, which asks for it."""
@@ -239,15 +318,19 @@ def build_graph(model):
     graph.add_node("format_layer", format_node)
     graph.add_node("values", values_node)
     graph.add_node("calculate", calculate_node)
+    graph.add_node("judge", judge_node)
+    graph.add_node("agent", agent_node)
     graph.add_node("answer", answer_node)
     graph.add_edge(START, "rewrite")
     graph.add_conditional_edges("rewrite", after_rewrite, ["extract", END])
     graph.add_conditional_edges("extract", after_extract, ["answer", "resolve"])
     graph.add_edge("resolve", "format_layer")
+    graph.add_edge("agent", "answer")
     graph.add_edge("format_layer", "values")
     graph.add_edge("values", "calculate")
     graph.add_edge("calculate", "answer")
-    graph.add_edge("answer", END)
+    graph.add_conditional_edges("judge", after_judge, ["agent", END])
+    graph.add_conditional_edges("answer", after_answer, ["judge", END])
     return graph.compile(checkpointer=MemorySaver())
 
 

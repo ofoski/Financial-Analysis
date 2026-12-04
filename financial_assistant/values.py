@@ -209,21 +209,36 @@ def get_shares(company, filing):
 def get_price(company, filing):
     """The stock's closing price on the filing's report date (the end of the
     fiscal year or quarter), from yfinance. If the market was closed that day,
-    the last trading day before it is used."""
+    the last trading day before it is used.
+
+    yfinance rewrites past prices for later stock splits (after NVIDIA's 10-for-1
+    split in June 2024, its January 2023 price shows as $20.36 instead of $203.65),
+    but the report's shares and EPS are on the share basis of the day it was filed.
+    So the price is multiplied back by every split after the filing date, from
+    yfinance's own split list (the one it used to rewrite the prices)."""
     import datetime
     import yfinance
+    from resolver import filing_date
 
     end = datetime.date.fromisoformat(filing["report_date"])
     start = end - datetime.timedelta(days=10)
-    history = yfinance.Ticker(company["ticker"]).history(
-        start=start.isoformat(), end=(end + datetime.timedelta(days=1)).isoformat(), auto_adjust=False)
+    stock = yfinance.Ticker(company["ticker"])
+    history = stock.history(start=start.isoformat(), end=(end + datetime.timedelta(days=1)).isoformat(),
+                            auto_adjust=False)
     result = {"company": company["name"], "period": f"{filing['period']} {filing['year']}",
               "report_date": filing["report_date"], "variable": "Price"}
     if history.empty:
         result.update(value=None, status="not_found", message="no share price was found for this date")
         return result
-    result.update(value=round(float(history["Close"].iloc[-1]), 4), date=history.index[-1].date().isoformat(),
-                  status="found")
+    trading_day = history.index[-1].date()
+    filed = filing_date(company["cik"], filing["filing_id"])
+    basis_day = datetime.date.fromisoformat(filed) if filed else trading_day
+    factor = 1.0
+    for day, ratio in stock.splits.items():
+        if day.date() > basis_day:
+            factor *= float(ratio)
+    result.update(value=round(float(history["Close"].iloc[-1]) * factor, 4), date=trading_day.isoformat(),
+                  split_factor=factor, status="found")
     return result
 
 

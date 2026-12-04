@@ -97,8 +97,17 @@ def ask_format(model, company, filing):
             "not_part": [v for v in FORMAT_VARIABLES if str(answer.get(v.lower(), "yes")).strip().lower() == "no"]}
 
 
+def format_rule(kind):
+    """The FASB rule from FORMAT_PROMPT for a format, e.g. the "Banks and savings institutions: ..." line
+    for "bank", so other steps (the judge) can see why a line doesn't apply. Empty if none matches."""
+    word = str(kind).strip().lower()[:5]
+    rules = [line[2:] for line in FORMAT_PROMPT.splitlines() if line.startswith("- ")]
+    return next((rule for rule in rules if word and word in rule.lower()[:40]), "")
+
+
 def not_applicable_result(company, filing, variable, kind):
     """The result for a variable that doesn't apply, in the same shape as get_value's."""
     return {"company": company["name"], "period": f"{filing['period']} {filing['year']}",
             "report_date": filing["report_date"], "variable": variable, "value": None,
-            "status": "not_applicable", "message": f"this doesn't apply to this type of company ({kind})"}
+            "status": "not_applicable", "message": f"this doesn't apply to this type of company ({kind})",
+            "rule": format_rule(kind)}

@@ -1,0 +1,72 @@
+name: Deploy to Hugging Face
+
+# runs when the app's code on main changes (or by hand from the Actions tab)
+on:
+  push:
+    branches: [main]
+    paths:
+      - "financial_assistant/**"
+      - "xbrl_pipeline/**"
+  workflow_dispatch:
+
+jobs:
+  # 1. check the code first; if this fails, nothing is deployed
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install ruff
+
+      - run: ruff check .
+
+  # 2. run the app's tests (no model, no internet); if one fails, nothing is deployed
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - working-directory: financial_assistant
+        run: pip install -r requirements.txt
+
+      - working-directory: financial_assistant
+        run: python -m pytest tests/ -v
+
+  # 3. upload the app's files to the Space; the Space then rebuilds by itself
+  deploy:
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install huggingface_hub
+
+      # only the files the app uses; the Space's own README.md, requirements.txt,
+      # fasb_definitions.json and secrets are left as they are
+      - env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - <<'EOF'
+          from huggingface_hub import HfApi
+          HfApi().upload_folder(
+              repo_id="Ofoski/financial-assistant",
+              repo_type="space",
+              folder_path=".",
+              allow_patterns=["financial_assistant/*.py", "xbrl_pipeline/*.py",
+                              "variable_lookup/companies_cache.json"],
+              ignore_patterns=["financial_assistant/admin.py"],
+              commit_message="Deploy from GitHub",
+          )
+          EOF
